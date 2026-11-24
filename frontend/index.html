@@ -65,6 +65,29 @@
                     </label>
                 </div>
 
+                <details id="project-space" class="project-space hidden">
+                    <summary>项目空间 <span id="project-summary" class="muted" aria-live="polite"></span></summary>
+                    <div class="project-fields">
+                        <label for="project-root">关联项目目录</label>
+                        <input id="project-root" type="text" spellcheck="false" autocomplete="off"
+                            placeholder="留空时使用目标会话建议" aria-describedby="project-suggestion">
+                        <div id="project-suggestion" class="muted" aria-live="polite"></div>
+                        <button id="project-use-suggestion" class="small-button" type="button">
+                            使用会话建议
+                        </button>
+                        <label for="project-target-files">目标文件 <span class="muted">每行一个，相对目标 worktree</span></label>
+                        <textarea id="project-target-files" rows="2" spellcheck="false" placeholder="src/example.py"></textarea>
+                        <label for="project-references">参考资料 <span class="muted">每行一个，相对关联项目</span></label>
+                        <textarea id="project-references" rows="2" spellcheck="false" placeholder="docs/acceptance.md"></textarea>
+                        <label for="project-rules">手动指定规则 <span class="muted">每行一个，相对目标 worktree 或手选项目</span></label>
+                        <textarea id="project-rules" rows="2" spellcheck="false" placeholder="docs/project-rules.md"></textarea>
+                        <p class="muted">适用的规则和指定的资料会随请求发给润色模型。结果里可以核对原文和出处。</p>
+                    </div>
+                </details>
+                <p id="project-local-note" class="muted hidden">
+                    项目空间可在<a id="project-local-link" target="_blank" rel="noopener noreferrer">本机 Sidecar 页面</a>使用。
+                </p>
+
                 <div class="section-heading draft-heading">
                     <div><span class="eyebrow">DRAFT</span><h2>撰写草稿</h2></div>
                     <button id="sample-button" class="text-button" type="button">填入示例</button>
@@ -140,6 +163,10 @@
                         <span id="status-badge" class="status-badge">等待润色</span>
                     </div>
                 </div>
+                <details id="project-evidence" class="project-space project-preview hidden">
+                    <summary>本次润色的规则与资料 <span id="project-evidence-count" class="muted"></span></summary>
+                    <div id="project-evidence-body"></div>
+                </details>
                 <div id="analysis-panel" class="result-panel" role="tabpanel" aria-labelledby="analysis-panel-tab">
                     <div id="continuation-panel" class="continuation-panel hidden" aria-live="polite"></div>
                     <div class="result-shell">

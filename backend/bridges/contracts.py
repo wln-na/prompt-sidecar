@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 
 
@@ -69,6 +70,16 @@ class BridgeHealth(TypedDict, total=False):
     message: str
 
 
+class ProjectRuntime(TypedDict, total=False):
+    adapter: str
+    local: bool
+    home: Path
+    reason: str
+    version: str
+    # Optional adapter evidence scoped to the current session: canonical path -> SHA-256.
+    loaded_rules: dict[str, str]
+
+
 class ContextPacket(TypedDict, total=False):
     available: bool
     requires_binding: bool
@@ -88,6 +99,7 @@ class ContextPacket(TypedDict, total=False):
     model_source: str
     model_timestamp: str
     metadata_only: NotRequired[bool]
+    agent_version: str
 
 
 class SendResult(TypedDict, total=False):
@@ -117,6 +129,10 @@ class SessionBridge(ABC):
 
     def __init__(self, config: BridgeConfig | None = None) -> None:
         self.config = config or {}
+
+    def project_runtime(self, packet: ContextPacket) -> ProjectRuntime:
+        return {"adapter": self.adapter, "local": False,
+                "reason": "当前桥接没有可验证的本机项目路径，可手动关联并指定来源"}
 
     @abstractmethod
     def capabilities(self) -> BridgeCapabilities:

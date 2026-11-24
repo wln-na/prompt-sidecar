@@ -235,3 +235,90 @@
     background: var(--accent-soft);
     color: var(--accent);
 }
+
+.project-space {
+    min-width: 0;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 12px;
+    overflow-wrap: anywhere;
+}
+
+.project-space summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.project-space .muted {
+    font-size: 12px;
+    font-weight: 400;
+}
+
+.project-fields {
+    display: grid;
+    gap: 6px;
+    margin-top: 10px;
+}
+
+.project-fields label {
+    margin-top: 5px;
+}
+
+.project-fields input,
+.project-fields textarea {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    padding: 6px 8px;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+}
+
+.project-fields textarea {
+    resize: vertical;
+}
+
+.project-fields button {
+    justify-self: start;
+}
+
+.project-preview #project-evidence-body {
+    margin-top: 8px;
+}
+
+.project-path,
+.project-issues {
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+.project-issues {
+    padding-left: 18px;
+}
+
+.project-sources {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+}
+
+.project-source {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    border-top: 1px solid var(--line);
+    padding-top: 8px;
+}
+
+.project-source blockquote {
+    margin: 4px 0;
+    padding-left: 8px;
+    border-left: 2px solid var(--line);
+    white-space: pre-wrap;
+    font-size: 12px;
+}

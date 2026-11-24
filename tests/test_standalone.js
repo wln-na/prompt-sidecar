@@ -52,7 +52,7 @@ function contextResponse(sessionId = "session-one", source = "codex") {
     };
 }
 
-async function harness({ search = "?source=codex&session_id=session-one", context } = {}) {
+async function harness({ search = "?source=codex&session_id=session-one", context, projectSuggestion } = {}) {
     const elements = new Map();
     for (const match of html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
         const node = element(match[0].match(/\bclass="([^"]*)"/)?.[1]);
@@ -73,7 +73,8 @@ async function harness({ search = "?source=codex&session_id=session-one", contex
         ["GET /api/bootstrap", () => ({
             kind: "prompt-sidecar-local", version: "0.4.0", panel_mode: "hosted",
             api_base: "http://127.0.0.1:9876", local_only: true,
-            capabilities: ["sessions", "context", "polish", "next_step", "send"],
+            capabilities: ["sessions", "context", "polish", "next_step", "send",
+                ...(projectSuggestion ? ["project_space"] : [])],
         })],
         ["GET /api/config", () => ({ bridges: {
             codex: { adapter: "codex", read_only: false },
@@ -111,6 +112,7 @@ async function harness({ search = "?source=codex&session_id=session-one", contex
             url.searchParams.get("source") || "codex",
         ))],
     ]);
+    if (projectSuggestion) routes.set("POST /api/project-space", projectSuggestion);
     const location = new URL(`http://127.0.0.1:9876/${search}`);
     const sandbox = vm.createContext({
         URL, URLSearchParams,
@@ -531,3 +533,35 @@ for (const readOnly of [true, undefined, false]) {
         assert.equal(h.requests("/api/send").length, readOnly === false ? 1 : 0);
     });
 }
+
+
+test("project suggestion survives manual input but is discarded after switching sessions", async () => {
+    const first = deferred();
+    const second = deferred();
+    const h = await harness({ projectSuggestion: (_url, options) => (
+        JSON.parse(options.body).session_id === "session-one" ? first.promise : second.promise
+    ) });
+    const input = async (selector, value) => {
+        const el = h.elements.get(selector);
+        el.value = value;
+        await el.dispatchEvent({ type: "input" });
+    };
+    await input("#project-root", "/fixture/manual");
+    first.resolve({ suggested_root: "/fixture/first" });
+    await h.flush();
+    assert.equal(h.run("state.projectSuggestion"), "/fixture/first");
+    assert.equal(h.elements.get("#project-use-suggestion").disabled, false);
+    await input("#project-references", "acceptance.md");
+    await input("#project-rules", "rules.md");
+    h.run('bindSession("codex", "session-two")');
+    await h.flush();
+    assert.equal(h.run("state.projectSuggestion"), "");
+    assert.equal(h.elements.get("#project-rules").value, "");
+    assert.equal(h.elements.get("#project-references").value, "acceptance.md");
+    h.run('bindSession("codex", "session-one")');
+    await h.flush();
+    second.resolve({ suggested_root: "/fixture/stale" });
+    await h.flush();
+    assert.equal(h.run("state.projectSuggestion"), "/fixture/first");
+    assert.equal(h.elements.get("#project-root").value, "/fixture/manual");
+});

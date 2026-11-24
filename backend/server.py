@@ -44,6 +44,15 @@ from bridges import (
     retag_sessions,
     unsupported_model_selection,
 )
+from bridges.contracts import ProjectRuntime
+from claude_rule_loads import load_records as load_claude_rule_records
+from project_space import (
+    append_project_uses,
+    model_evidence,
+    prepare_preview,
+    project_fingerprint,
+    resolve_project_space,
+)
 from prompt_templates import BUILTIN_MODE_TEMPLATES, BUILTIN_STYLE_TEMPLATES
 
 
@@ -195,8 +204,8 @@ DEFAULT_SIDECAR_CONFIG: dict[str, Any] = {
             "model_selection": dict(DEFAULT_MODEL_SELECTION),
             "timeout_ms": 120000,
             "retry_count": 1,
-            "home": str(Path.home() / ".claude"),
-            "projects_dir": str(Path.home() / ".claude" / "projects"),
+            "home": str(Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")),
+            "projects_dir": str(Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"),
             "bin": "claude",
         },
         "workbuddy_local": {
@@ -1332,6 +1341,9 @@ class CodexBridge(SessionBridge):
         self.home = Path(config.get("home") or CODEX_HOME)
         self.transport = str(config.get("transport") or "auto").strip().lower()
 
+    def project_runtime(self, packet: ContextPacket) -> ProjectRuntime:
+        return {"adapter": self.adapter, "local": True, "home": self.home}
+
     def capabilities(self) -> BridgeCapabilities:
         can_send = not bool(self.config.get("read_only", False))
         return {
@@ -1415,6 +1427,10 @@ class DshBridge(SessionBridge):
             config.get("workspace_storage") or Path.home() / ".dsh" / "storages" / "workspace.json"
         )
 
+    def project_runtime(self, packet: ContextPacket) -> ProjectRuntime:
+        return {"adapter": self.adapter, "local": True,
+                "reason": "DSH 会话提供本机目录，原生规则加载记录尚未接入"}
+
     def capabilities(self) -> BridgeCapabilities:
         can_send = not bool(self.config.get("read_only", False))
         return {
@@ -1491,10 +1507,19 @@ class ClaudeBridge(SessionBridge):
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__(config)
-        self.home = Path(config.get("home") or Path.home() / ".claude")
+        self.home = Path(config.get("home") or os.environ.get("CLAUDE_CONFIG_DIR")
+                         or Path.home() / ".claude").expanduser()
         self.projects_dir = Path(config.get("projects_dir") or self.home / "projects")
         self.bin = str(config.get("bin") or "claude")
         self.read_only = bool(config.get("read_only", True))
+
+    def project_runtime(self, packet: ContextPacket) -> ProjectRuntime:
+        return {"adapter": self.adapter, "local": True, "home": self.home,
+                "version": packet.get("agent_version", ""),
+                "loaded_rules": load_claude_rule_records(
+                    self.home, packet.get("session_id", ""), packet.get("cwd", ""),
+                    packet.get("transcript_path", ""),
+                )}
 
     def capabilities(self) -> BridgeCapabilities:
         return {
@@ -1592,6 +1617,12 @@ class WorkBuddyBridge(SessionBridge):
         self.home = Path(config.get("home") or Path.home() / ".workbuddy")
         self.db_path = Path(config.get("db_path") or self.home / "workbuddy.db")
         self.projects_dir = Path(config.get("projects_dir") or self.home / "projects")
+
+    def project_runtime(self, packet: ContextPacket) -> ProjectRuntime:
+        if self.surface != "local":
+            return super().project_runtime(packet)
+        return {"adapter": self.adapter, "local": True,
+                "reason": "WorkBuddy 本地会话可提供工作目录，原生规则配置尚未接入"}
 
     def capabilities(self) -> BridgeCapabilities:
         if self.surface == "local":
@@ -2444,6 +2475,10 @@ class GeminiBridge(SessionBridge):
         self.bin = str(config.get("bin") or "gemini")
         self.read_only = bool(config.get("read_only", True))
 
+    def project_runtime(self, packet: ContextPacket) -> ProjectRuntime:
+        return {"adapter": self.adapter, "local": True,
+                "reason": "Gemini CLI 会话可能提供本机目录，原生规则配置尚未接入"}
+
     def capabilities(self) -> BridgeCapabilities:
         return {
             "list_sessions": True,
@@ -2979,6 +3014,7 @@ def read_transcript(path: Path) -> tuple[list[dict[str, str]], dict[str, str]]:
     meta = {
         "session_id": path.stem.split("-")[-1],
         "cwd": "",
+        "turn_cwd": "",
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(path.stat().st_mtime)),
         **model_observation(),
     }
@@ -2992,6 +3028,8 @@ def read_transcript(path: Path) -> tuple[list[dict[str, str]], dict[str, str]]:
         payload = record.get("payload", {})
         if isinstance(payload, dict):
             if record.get("type") == "turn_context":
+                if isinstance(payload.get("cwd"), str) and payload["cwd"]:
+                    meta["turn_cwd"] = payload["cwd"]
                 meta.update(model_observation(
                     payload.get("model"), "turn_context", record.get("timestamp"),
                 ))
@@ -3085,7 +3123,7 @@ def build_context_packet(
         "source": "codex",
         "session_id": (thread or meta).get("session_id", ""),
         "session_title": thread.get("title", "") if thread else "",
-        "cwd": thread.get("cwd", "") if thread else meta.get("cwd", ""),
+        "cwd": meta["turn_cwd"] or (thread.get("cwd", "") if thread else meta["cwd"]),
         "updated_at": thread.get("updated_at", "") if thread else meta.get("updated_at", ""),
         "messages": selected,
         "context": context,
@@ -3141,13 +3179,16 @@ def normalize_continuation_analysis(value: Any) -> dict[str, Any]:
         elif str(item).strip():
             completed.append({"item": str(item).strip(), "evidence": ""})
     completed = [item for item in completed if item["item"]]
+    raw_alternatives = value.get("alternatives")
+    if not isinstance(raw_alternatives, list):
+        raw_alternatives = []
     primary = _recommendation(
         value.get("recommended_next_step", value.get("primary_recommendation")),
         "完成原任务范围内的下一项工作",
     )
     alternatives = [
         _recommendation(item, "可选下一步")
-        for item in value.get("alternatives", [])
+        for item in raw_alternatives
         if isinstance(item, (dict, str))
     ][:2]
     missing = _string_list(value.get("missing"))
@@ -3192,6 +3233,8 @@ def normalize_continuation_analysis(value: Any) -> dict[str, Any]:
 def render_continuation_prompt(
     analysis: dict[str, Any],
     recommendation: dict[str, Any] | None = None,
+    *,
+    codex: bool = True,
 ) -> str:
     recommendation = recommendation or analysis["recommended_next_step"]
     status = analysis.get("status", "ready")
@@ -3224,7 +3267,8 @@ def render_continuation_prompt(
         unresolved = []
         scope = [
             *scope,
-            "普通实现决策由 Codex 主 Agent 自主选择，不要暂停等待用户逐项确认。",
+            ("普通实现决策由 Codex 主 Agent 自主选择，不要暂停等待用户逐项确认。"
+             if codex else "普通实现决策由当前 Agent 自主处理。"),
         ]
     if requires_human_decision:
         scope = ["先暂停主变更，回答以下澄清问题；在获得确认前不要擅自选择方案。"]
@@ -3250,7 +3294,7 @@ def render_continuation_prompt(
         "",
         "本轮工作范围：\n" + "\n".join(f"- {item}" for item in scope),
         "",
-        "Codex 执行协议：\n" + CODEX_EXECUTION_PROTOCOL,
+        CODEX_EXECUTION_PROTOCOL if codex else CONTINUATION_EXECUTION_GUIDANCE,
         "",
         "完成条件：\n" + "\n".join(
             f"{index}. {item}" for index, item in enumerate(criteria, 1)
@@ -3275,18 +3319,29 @@ def render_continuation_prompt(
     return "\n".join(lines).strip()
 
 
+CONTINUATION_EXECUTION_GUIDANCE = (
+    "使用目标 Agent 当前可用的功能完成任务，保持原有范围和权限。"
+    "自主处理普通实现决策，遇到目标冲突、范围扩大或须授权的操作时再向用户确认。"
+    "报告实际改动、验证结果和仍待解决的问题。"
+)
+
+
 def build_continuation_model_prompt(
     context: str,
     messages: list[dict[str, str]],
+    *,
+    codex: bool = True,
 ) -> str:
     recent_text = json.dumps(messages[-6:], ensure_ascii=False, indent=2)
-    return f"""You are Prompt Sidecar's task-continuation analyzer for a Codex session.
+    target = 'a Codex' if codex else 'the bound Agent'
+    protocol = CODEX_EXECUTION_PROTOCOL if codex else CONTINUATION_EXECUTION_GUIDANCE
+    return f"""You are Prompt Sidecar's task-continuation analyzer for {target} session.
 Analyze the supplied session evidence.
 Do not invent the user's goal, completed work, evidence, permissions, or acceptance criteria.
 Prefer unfinished work inside the original scope. If the evidence shows the user must decide,
 return status needs_user_decision and ask concise clarifying questions instead of selecting a plan.
 Do not use needs_user_decision for ordinary implementation choices, task decomposition, execution order,
-tool choice, or verification strategy. The Codex main Agent decides those autonomously.
+tool choice, or verification strategy. The target Agent decides those autonomously.
 Use decision_type=ordinary_implementation for a non-blocking implementation choice. Use one of
 goal_conflict, scope_expansion, production_or_destructive, permission_or_secret, external_message,
 or insufficient_context only when a human decision is required.
@@ -3308,8 +3363,8 @@ SESSION_CONTEXT:
 RECENT_MESSAGES:
 {recent_text}
 
-CODEX_EXECUTION_PROTOCOL:
-{CODEX_EXECUTION_PROTOCOL}
+EXECUTION_GUIDANCE:
+{protocol}
 """.strip()
 
 
@@ -3337,6 +3392,7 @@ def generate_next_step(
     source: str,
     session_id: str,
     context_packet: dict[str, Any],
+    project_space: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     context = str(context_packet.get("context", "")).strip()
     messages = context_packet.get("messages", [])
@@ -3354,15 +3410,88 @@ def generate_next_step(
             }
         )
         analysis["final_prompt"] = ""
+        if project_space is not None:
+            analysis["project_space"] = prepare_preview(project_space)
         return analysis
-    raw = call_model(build_continuation_model_prompt(context, messages))
-    analysis = normalize_continuation_analysis(parse_json_object(raw))
+    codex = project_space is None or project_space["target"]["adapter"] == "codex"
+    model_prompt = build_continuation_model_prompt(context, messages, codex=codex)
+    evidence = model_evidence(project_space) if project_space is not None else ""
+    if evidence:
+        model_prompt += ("\n\nReturn project_uses and project_conflicts inside each recommendation "
+                         "and alternative so its evidence matches its own scope.\n" + evidence)
+    raw = parse_json_object(call_model(model_prompt))
+    analysis = normalize_continuation_analysis(raw)
     recommendations = [analysis["recommended_next_step"], *analysis["alternatives"]]
-    for recommendation in recommendations:
-        recommendation["prompt"] = render_continuation_prompt(analysis, recommendation)
+    raw_options = raw.get("alternatives")
+    raw_options = ([item for item in raw_options if isinstance(item, (dict, str))]
+                   if isinstance(raw_options, list) else [])
+    for index, recommendation in enumerate(recommendations):
+        prompt = render_continuation_prompt(analysis, recommendation, codex=codex)
+        if project_space is not None:
+            entry = (raw.get("recommended_next_step") if index == 0 else
+                     raw_options[index - 1] if index <= len(raw_options) else None)
+            preview = prepare_preview(project_space, entry if isinstance(entry, dict) else None)
+            recommendation["project_space"] = preview
+            prompt = append_project_uses(prompt, preview)
+        recommendation["prompt"] = prompt
+    if project_space is not None:
+        analysis["project_space"] = recommendations[0]["project_space"]
     analysis["recommendations"] = recommendations
     analysis["final_prompt"] = recommendations[0]["prompt"]
     return analysis
+
+
+def project_selection(body: dict[str, Any]) -> dict[str, Any] | None:
+    if "project_space" not in body:
+        return None
+    selection = body["project_space"]
+    if not isinstance(selection, dict):
+        raise ValueError("项目空间参数必须是对象")
+    return selection
+
+
+def read_project_target(source: str | None, session_id: str | None) -> tuple[
+    SessionBridge | None, ContextPacket,
+]:
+    if not session_id:
+        return None, empty_context_packet(source or "", "尚未绑定会话", requires_binding=True)
+    bridge = resolve_bridge(source)
+    try:
+        packet = bridge.build_context_packet(session_id)
+    except (OSError, sqlite3.Error, BridgeAuthError, BridgeUnavailableError):
+        packet = empty_context_packet(source or "codex", "无法读取所选会话")
+    if packet.get("session_id") != session_id:
+        packet = empty_context_packet(source or "codex", "无法验证所选会话的工作目录")
+        packet["session_id"] = session_id
+    return bridge, {**packet, "source": source or "codex"}
+
+
+def project_evidence_for_target(
+    bridge: SessionBridge | None, packet: ContextPacket, selection: dict[str, Any],
+) -> dict[str, Any]:
+    runtime = bridge.project_runtime(packet) if bridge and packet.get("session_id") else {}
+    return resolve_project_space(runtime, packet, selection)
+
+
+def polish_with_project(prompt: str, space: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    evidence = model_evidence(space)
+    if not evidence:
+        return call_model(prompt), prepare_preview(space)
+    request = prompt + ("\n\nOverride the response format only: return JSON with polished "
+                        "(prompt text without evidence-derived additions), project_uses and "
+                        "project_conflicts.\n" + evidence)
+    raw = call_model(request)
+    try:
+        parsed = parse_json_object(raw)
+        if not isinstance(parsed.get("polished"), str) or not parsed["polished"].strip():
+            raise ValueError("Missing polished prompt")
+    except ValueError:
+        # The old text interface is still usable if the model cannot provide provenance.
+        preview = prepare_preview(space)
+        preview["issues"].append({"path": "项目证据", "detail": "模型未返回可核对的出处，已仅用草稿和会话重新润色"})
+        return call_model(prompt), preview
+    preview = prepare_preview(space, parsed)
+    return append_project_uses(parsed["polished"].strip(), preview), preview
 
 
 def normalize_output_structure(value: Any) -> list[str]:
@@ -3380,15 +3509,24 @@ def build_request_prompt(
     context: str,
     output_style: str = "concise",
     output_structure: Any = None,
+    *,
+    target_adapter: str = "codex",
 ) -> str:
     prompt_settings = load_prompt_settings()["effective"]
     structure = normalize_output_structure(
         output_structure if output_structure is not None
         else prompt_settings["defaults"]["output_structure"]
     )
-    mode_rules = prompt_settings["modes"]
+    mode_rule = prompt_settings["modes"][mode]
+    if mode == "agent" and target_adapter != "codex" and mode_rule == BUILTIN_MODE_TEMPLATES[mode]:
+        mode_rule = (
+            "Write a directly executable coding-agent task prompt. Organize it around scope, "
+            "constraints, verification, acceptance and any required human decisions. Use only "
+            "capabilities available to the target Agent."
+        )
     style_rules = prompt_settings["styles"]
-    agent_protocol = CODEX_EXECUTION_PROTOCOL if mode == "agent" else "[agent mode only]"
+    agent_protocol = (CODEX_EXECUTION_PROTOCOL if target_adapter == "codex"
+                      else CONTINUATION_EXECUTION_GUIDANCE) if mode == "agent" else "[agent mode only]"
     preferences = prompt_settings["general_preferences"].strip()
     preference_block = f"\nUSER_PREFERENCES:\n{preferences}\n" if preferences else ""
     system = f"""You are Prompt Sidecar, a prompt editor that runs outside the user's main conversation.
@@ -3413,8 +3551,8 @@ rules:
 - Each requirement appears once; no cross-section repetition.
 - Every bullet must add a fact, action, constraint, evidence, risk, or next action.
 - Mark unverified claims explicitly as 未验证 or 假设.
-{mode_rules[mode]}
-CODEX_AGENT_EXECUTION_PROTOCOL:
+{mode_rule}
+{'CODEX_AGENT_EXECUTION_PROTOCOL' if target_adapter == 'codex' else 'AGENT_EXECUTION_GUIDANCE'}:
 {agent_protocol}
 {preference_block}
 Return only the final polished prompt. Do not wrap it in Markdown fences and do not add commentary.
@@ -3681,6 +3819,7 @@ def read_claude_transcript(path: Path) -> tuple[list[dict[str, str]], dict[str, 
     meta: dict[str, Any] = {
         "session_id": path.stem,
         "cwd": "",
+        "agent_version": "",
         "title": "",
         "updated_at_ms": int(path.stat().st_mtime * 1000),
         **model_observation(),
@@ -3695,8 +3834,10 @@ def read_claude_transcript(path: Path) -> tuple[list[dict[str, str]], dict[str, 
         session_id = record.get("sessionId")
         if session_id:
             meta["session_id"] = str(session_id)
-        if record.get("cwd"):
+        if record.get("cwd") and record.get("isSidechain") is not True:
             meta["cwd"] = str(record["cwd"])
+        if isinstance(record.get("version"), str) and record.get("isSidechain") is not True:
+            meta["agent_version"] = record["version"]
         if record.get("lastPrompt"):
             meta["title"] = strip_injected_blocks(str(record["lastPrompt"]))[:80]
         timestamp = record.get("timestamp")
@@ -3799,6 +3940,7 @@ def build_claude_context_packet(
         "session_id": str(meta["session_id"]),
         "session_title": str(meta["title"]),
         "cwd": str(meta["cwd"]),
+        "agent_version": str(meta["agent_version"]),
         "updated_at": timestamp_text(int(meta["updated_at_ms"] // 1000)),
         "messages": selected,
         "context": context,
@@ -4409,7 +4551,7 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
                     "api_base": f"http://127.0.0.1:{port}",
                     "local_only": True,
                     "capabilities": [
-                        "sessions", "context", "polish", "next_step", "send"
+                        "sessions", "context", "polish", "next_step", "send", "project_space"
                     ],
                 }
             )
@@ -4490,6 +4632,7 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
             "/api/send",
             "/api/config",
             "/api/prompt-config",
+            "/api/project-space",
         }:
             self.respond_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             return
@@ -4503,8 +4646,18 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("Request body must be an object")
+            selection = project_selection(body)
+            if selection is not None or path == "/api/project-space" or "project_fingerprint" in body:
+                self.require_project_origin()
             if path == "/api/polish":
                 polish_meta = polish_request_metadata(body, self.headers)
+            if path == "/api/project-space":
+                source = str(body.get("source") or "").strip() or None
+                session_id = str(body.get("session_id") or "").strip() or None
+                bridge, packet = read_project_target(source, session_id)
+                space = project_evidence_for_target(bridge, packet, selection or {})
+                self.respond_json({"ok": True, **prepare_preview(space)})
+                return
             if path == "/api/config":
                 save_sidecar_config(body.get("bridges"))
                 self.respond_json({
@@ -4519,14 +4672,24 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
                 source = str(body.get("source", "")).strip() or "codex"
                 session_id = str(body.get("session_id", "")).strip()
                 supplied_context = str(body.get("context", "")).strip()
-                context_packet = resolve_bridge(source).build_context_packet(session_id or None)
-                if supplied_context:
+                space = None
+                if session_id or selection is not None:
+                    bridge, context_packet = read_project_target(source, session_id or None)
+                else:
+                    bridge = resolve_bridge(source)
+                    context_packet = bridge.build_context_packet(None)
+                if not session_id and supplied_context:
                     context_packet = {**context_packet, "context": supplied_context}
+                if selection is not None:
+                    space = project_evidence_for_target(bridge, context_packet, selection)
                 result = generate_next_step(
                     source=source,
                     session_id=session_id,
                     context_packet=context_packet,
+                    project_space=space,
                 )
+                if space is not None:
+                    result["project_fingerprint"] = project_fingerprint(space)
                 self.respond_json(
                     {
                         "ok": True,
@@ -4550,6 +4713,13 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
                 if not message:
                     raise ValueError("Message is required")
                 bridge = resolve_bridge(source)
+                if "project_fingerprint" in body:
+                    packet = bridge.build_context_packet(session_id)
+                    if packet.get("session_id") != session_id:
+                        raise RequestError("project_changed", "无法重新核对目标会话，请刷新并重新生成")
+                    space = project_evidence_for_target(bridge, packet, selection or {})
+                    if project_fingerprint(space) != body["project_fingerprint"]:
+                        raise RequestError("project_changed", "目标 worktree 或项目来源已变化，请重新生成")
                 model_id, effective_model = model_plan_for_send(bridge, source)
                 send_request: BridgeSendRequest = {
                     "source": source,
@@ -4593,16 +4763,32 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
             if mode not in ALLOWED_MODES:
                 raise ValueError("Unsupported mode")
             context = supplied_context if use_context else ""
-            if use_context and not context:
+            project_response = {}
+            space = None
+            target_cwd = ""
+            if selection is not None:
+                bridge, packet = read_project_target(source, session_id)
+                space = project_evidence_for_target(bridge, packet, selection)
+                target_cwd = str(packet.get("cwd") or "")
+                if session_id:
+                    context = packet.get("context", "") if use_context else ""
+            elif use_context and not context:
                 if source:
                     context = resolve_bridge(source).build_context_packet(session_id)["context"]
                 else:
                     context = build_context_packet(session_id=session_id)["context"]
             started = time.perf_counter()
-            polished = ensure_codex_agent_contract(
-                call_model(build_request_prompt(draft, mode, context, output_style, output_structure)),
-                mode,
+            model_prompt = build_request_prompt(
+                draft, mode, context, output_style, output_structure,
+                target_adapter=space["target"]["adapter"] if space is not None else "codex",
             )
+            if space is not None:
+                polished, preview = polish_with_project(model_prompt, space)
+                project_response = {"project_space": preview,
+                                    "project_fingerprint": project_fingerprint(space)}
+            else:
+                polished = call_model(model_prompt)
+            polished = ensure_codex_agent_contract(polished, mode)
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             self.respond_json(
                 {
@@ -4612,7 +4798,8 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
                     **polish_meta,
                     "source": source or "codex",
                     "session_id": session_id,
-                    "cwd": "",
+                    "cwd": target_cwd,
+                    **project_response,
                     "used_context": use_context,
                     "context_used": bool(context),
                     "context_chars": len(context),
@@ -4666,6 +4853,14 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
                     raise ValueError("invalid origin")
         except ValueError as exc:
             raise RequestError("local_request_required", "仅允许同源本机请求", 403) from exc
+
+    def require_project_origin(self) -> None:
+        """Project file access is limited to the connector's own local UI/clients."""
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host", "")
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if (origin and urlsplit(origin).netloc != host) or fetch_site not in (None, "same-origin"):
+            raise RequestError("project_local_only", "请在本机 Sidecar 页面使用项目空间", 403)
 
     def serve_static(self, path: str) -> None:
         relative = "index.html" if path in {"", "/"} else path.lstrip("/")

@@ -31,6 +31,12 @@ const state = {
         apiBase: "",
     },
     promptConfig: null,
+    projectEnabled: false,
+    projectSuggestion: "",
+    projectFingerprint: "",
+    projectPreview: null,
+    projectBaseline: "",
+    targetCwd: "",
 };
 const $ = (selector) => document.querySelector(selector);
 const draftEl = $("#draft");
@@ -78,6 +84,7 @@ let toastTimer = null;
 let contextLoadGeneration = 0;
 let bindingGeneration = 0;
 let bridgeStatusGeneration = 0;
+let projectSuggestionGeneration = 0;
 let bridgeConfigRenderPending = false;
 
 const SOURCE_LABELS = {
@@ -643,7 +650,9 @@ function renderContinuation(data) {
             continuationPanel.querySelectorAll(".recommendation-tab").forEach((tab, tabIndex) => {
                 tab.classList.toggle("active", tabIndex === index);
             });
-            setResult(recommendations[index]?.prompt || "");
+            const option = recommendations[index] || {};
+            setResult(option.prompt || "");
+            showGeneratedProject({ ...option, project_fingerprint: data.project_fingerprint }, option.prompt || "");
         });
     });
 }
@@ -1460,14 +1469,97 @@ async function loadSessions() {
     return sessionsLoadPromise;
 }
 
-function setSessionBinding(source, sessionId) {
-    if (state.source === source && state.sessionId === sessionId) return;
+function projectLines(selector) {
+    return $(selector).value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+}
+
+function projectPayload() {
+    if (!state.projectEnabled) return {};
+    return { project_space: {
+        root: $("#project-root").value.trim(),
+        target_files: projectLines("#project-target-files"),
+        references: projectLines("#project-references"),
+        rules: projectLines("#project-rules"),
+    } };
+}
+
+function showProjectSuggestion() {
+    const root = $("#project-root").value.trim();
+    const suggestion = state.projectSuggestion;
+    $("#project-summary").textContent = root ? `· ${projectName(root)}（手动关联）`
+        : suggestion ? `· ${projectName(suggestion)}（会话建议）` : "· 尚未关联";
+    $("#project-suggestion").textContent = suggestion
+        ? `会话建议 ${suggestion}` : "当前会话没有可用的本机目录，可以手动填写项目路径。";
+    $("#project-use-suggestion").disabled = !root || !suggestion;
+}
+
+async function loadProjectSuggestion() {
+    if (!state.projectEnabled || !state.sessionId) return;
+    const generation = ++projectSuggestionGeneration;
+    const source = state.source;
+    const sessionId = state.sessionId;
+    const isCurrent = () => generation === projectSuggestionGeneration
+        && source === state.source && sessionId === state.sessionId;
+    try {
+        const data = await fetchJson("/api/project-space", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ source, session_id: sessionId }),
+        });
+        if (!isCurrent()) return;
+        state.projectSuggestion = data.suggested_root || "";
+        showProjectSuggestion();
+    } catch {
+        if (!isCurrent()) return;
+        $("#project-suggestion").textContent = "暂时无法读取项目建议，可以手动填写项目路径。";
+    }
+}
+
+function renderProjectPreview(data = null) {
+    state.projectPreview = data;
+    const panel = $("#project-evidence");
+    panel.classList.toggle("hidden", !data);
+    if (!data) {
+        $("#project-evidence-body").innerHTML = "";
+        return;
+    }
+    const uses = data.uses || [];
+    const labels = { loaded: "Agent 已加载", discovered: "按平台配置发现", pending: "待匹配",
+        unmatched: "不匹配", explicit: "用户指定" };
+    const target = data.target || {};
+    const destination = target.session_id
+        ? [sourceLabel(target.source), target.title || target.session_id, target.cwd].filter(Boolean).join(" · ")
+        : "尚未绑定会话";
+    const edited = state.result !== state.projectBaseline;
+    $("#project-evidence-count").textContent = edited ? "· 原始生成记录" : `· 采用 ${uses.length} 项`;
+    const sources = (data.sources || []).map((item) => {
+        const adopted = uses.filter((use) => use.id === item.id);
+        const disposition = adopted.length ? "已写入提示词" : item.considered ? "模型参考，未写入" : "未采用";
+        return `<li class="project-source">
+            <strong>${escapeHtml(item.id)} · ${escapeHtml(item.path)}</strong>
+            <div class="muted">${item.kind === "reference" ? "参考资料" : "项目规则"} · ${escapeHtml(labels[item.status] || item.status)} · ${disposition}</div>
+            <div class="project-path">${escapeHtml(item.origin || "")}</div>
+            <div class="muted">适用范围 ${escapeHtml(item.scope || "")}</div>
+            ${adopted.length ? adopted.map((use) => `<p>${escapeHtml(use.requirement)}</p><blockquote>${escapeHtml(use.quote)}</blockquote>`).join("")
+                : `<blockquote>${escapeHtml(item.excerpt || "")}</blockquote>`}
+        </li>`;
+    }).join("");
+    const issues = (data.issues || []).map((issue) =>
+        `<li>${escapeHtml(issue.path)} · ${escapeHtml(issue.detail)}</li>`).join("");
+    $("#project-evidence-body").innerHTML = `
+        <div class="project-path"><strong>目标会话</strong> ${escapeHtml(destination)}</div>
+        <div class="project-path"><strong>关联项目</strong> ${escapeHtml(data.project?.root || "未关联")}</div>
+        ${edited ? '<p class="muted">结果已编辑，下方出处对应原始生成版本。</p>' : ""}
+        ${data.discovery_inferred ? '<p class="muted">平台发现基于当前本机配置，会话启动参数可能影响加载范围。</p>' : ""}
+        ${issues ? `<ul class="project-issues">${issues}</ul>` : ""}
+        ${sources ? `<ul class="project-sources">${sources}</ul>` : '<p class="muted">本次没有可引用的规则或资料。</p>'}`;
+}
+
+function resetProjectResult() {
     bindingGeneration += 1;
-    state.source = source;
-    state.sessionId = sessionId;
-    state.context = "";
-    draftEl.value = "";
-    $("#draft-count").textContent = "0 字";
+    state.projectFingerprint = "";
+    state.projectBaseline = "";
+    renderProjectPreview();
     setResult("");
     state.continuation = null;
     state.continuationSelection = 0;
@@ -1475,8 +1567,33 @@ function setSessionBinding(source, sessionId) {
     continuationPanel.classList.add("hidden");
     renderDecisionPanel({status: "ready"});
     setResultPanel("analysis");
-    applySessionModel();
     setBusy(false);
+}
+
+function showGeneratedProject(data, text) {
+    state.projectFingerprint = data.project_fingerprint || "";
+    state.projectBaseline = text;
+    renderProjectPreview(data.project_space || null);
+}
+
+function setSessionBinding(source, sessionId) {
+    if (state.source === source && state.sessionId === sessionId) return;
+    state.source = source;
+    state.sessionId = sessionId;
+    projectSuggestionGeneration += 1;
+    state.context = "";
+    state.targetCwd = "";
+    state.projectSuggestion = "";
+    draftEl.value = "";
+    $("#draft-count").textContent = "0 字";
+    if (state.projectEnabled) {
+        $("#project-target-files").value = "";
+        $("#project-rules").value = "";
+        if (!$("#project-root").value.trim()) $("#project-references").value = "";
+        showProjectSuggestion();
+    }
+    resetProjectResult();
+    applySessionModel();
 }
 
 async function loadContext(sessionId = null, source = null) {
@@ -1501,7 +1618,16 @@ async function loadContext(sessionId = null, source = null) {
         const nextSource = data.source || wantedSource || "";
         const nextSessionId = cleanSessionId(data.session_id) || requestedSessionId || "";
         setSessionBinding(nextSource, nextSessionId);
+        const cwd = data.cwd || "";
+        if (state.projectEnabled && state.targetCwd && state.targetCwd !== cwd) {
+            $("#project-target-files").value = "";
+            $("#project-rules").value = "";
+            if (!$("#project-root").value.trim()) $("#project-references").value = "";
+            resetProjectResult();
+        }
+        state.targetCwd = cwd;
         state.context = data.context || "";
+        void loadProjectSuggestion();
         applySessionModel(data);
         updateSourceUi();
         updateBindingSummary(data.session_title || data.cwd, state.sessionId, state.source);
@@ -1585,6 +1711,7 @@ async function polish() {
                 source: state.source,
                 output_style: state.outputStyle,
                 output_structure: state.outputStructure,
+                ...projectPayload(),
             }),
         });
         if (generation !== bindingGeneration) return;
@@ -1594,6 +1721,7 @@ async function polish() {
         renderDecisionPanel({status: "ready"});
         setResultPanel("analysis");
         setResult(data.polished);
+        showGeneratedProject(data, data.polished);
         const autoCopy = $("#auto-copy").checked;
         const copied = autoCopy ? await copyResult({ silent: true }) : false;
         if (generation !== bindingGeneration) return;
@@ -1625,12 +1753,14 @@ async function continueTask() {
                 source: state.source,
                 session_id: state.sessionId,
                 context: state.context,
+                ...projectPayload(),
             }),
         });
         if (generation !== bindingGeneration) return;
         if (data.ok === false) throw new Error(data.error || "下一步分析失败");
         renderContinuation(data);
         setResult(data.final_prompt || "");
+        showGeneratedProject(data, data.final_prompt || "");
         setResultPanel(
             decisionItems(data).length || data.status === "needs_user_decision"
                 ? "decision"
@@ -1689,6 +1819,8 @@ async function sendToCurrentSession() {
                 message: state.result,
                 source: requestSource,
                 mode: requestMode,
+                ...(state.projectFingerprint ? { ...projectPayload(),
+                    project_fingerprint: state.projectFingerprint } : {}),
             }),
         });
         if (generation !== bindingGeneration) return;
@@ -1745,8 +1877,21 @@ async function copyResult({ silent = false } = {}) {
 function restoreOriginal() {
     if (!draftEl.value) return;
     setResult(draftEl.value);
+    showGeneratedProject({}, draftEl.value);
     showToast("已恢复为原始草稿");
 }
+
+for (const selector of ["#project-root", "#project-target-files", "#project-references", "#project-rules"]) {
+    $(selector)?.addEventListener("input", () => {
+        if (selector === "#project-root") $("#project-references").value = "";
+        resetProjectResult();
+        showProjectSuggestion();
+    });
+}
+$("#project-use-suggestion")?.addEventListener("click", () => {
+    $("#project-root").value = "";
+    $("#project-root").dispatchEvent(new Event("input"));
+});
 
 polishButton.addEventListener("click", polish);
 continueButton.addEventListener("click", continueTask);
@@ -1822,6 +1967,7 @@ draftEl.addEventListener("input", () => {
 });
 resultEl.addEventListener("input", () => {
     state.result = resultEl.value;
+    if (state.projectPreview) renderProjectPreview(state.projectPreview);
     copyButton.disabled = !state.result;
     restoreButton.disabled = !state.result;
     updateSendControls();
@@ -1843,7 +1989,19 @@ document.querySelectorAll(".mode").forEach((button) => {
 const urlParams = new URLSearchParams(window.location.search);
 
 async function initialize() {
-    await loadBootstrap();
+    const bootstrap = await loadBootstrap();
+    if (bootstrap?.capabilities?.includes("project_space")) {
+        const apiOrigin = new URL(apiRequestUrl("/api/project-space"), window.location.href).origin;
+        state.projectEnabled = isLoopbackHostname(window.location.hostname)
+            && apiOrigin === new URL(window.location.href).origin;
+        if (state.projectEnabled) {
+            $("#project-space").classList.remove("hidden");
+            showProjectSuggestion();
+        } else {
+            $("#project-local-note").classList.remove("hidden");
+            $("#project-local-link").setAttribute("href", `${apiOrigin}/${window.location.search}`);
+        }
+    }
     updateSourceUi();
     await Promise.allSettled([
         loadPromptConfig(),

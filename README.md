@@ -28,6 +28,66 @@
 确认后的发送使用 `POST /api/send`。读取上下文和发送都以显式绑定的
 `source`、`session_id` 为目标。
 
+### 项目空间
+
+在本机 Sidecar 页面选中会话后，「项目空间」会按会话工作目录建议关联项目。可以接受建议，
+也可以输入其他项目的绝对路径。关联项目决定参考资料从哪里取，目标会话决定原生规则从哪个
+worktree 发现，以及确认发送后的去向。没有会话时，可以先选项目、引用资料并润色。
+
+「参考资料」按关联项目填写相对路径，用于引用项目说明、已确认的决策和验收资料，
+一行一个文件。「目标文件」填相对会话 worktree 的路径，供条件规则匹配。
+「手动指定规则」优先按目标 worktree 解析。没有可解析的本机 worktree 时，可使用手选项目。
+
+「继续已有任务（可选）」用绑定会话的历史生成下一步建议。「润色草稿」从用户草稿出发。
+两条流程都在结果里显示目标、关联项目、规则出处、适用范围和采用的原文。选中不同的续接
+方案会切换对应的预览。需要目标路径或宿主加载证据的规则会标为「待匹配」，读取失败和模型
+报告的规则冲突会在预览列出。用户可编辑生成结果，确认后按桥接能力发送。项目来源或目标
+worktree 有变化时，页面会要求重新生成。
+
+| 当前接入 | 项目空间可用来源 |
+| --- | --- |
+| Codex | 目标 worktree 和当前会话工作目录下的 `AGENTS.override.md`、`AGENTS.md` 和配置备用名。读取本机 `config.toml` 和受信任项目配置的相关字段，显示为「按平台配置发现」。 |
+| Claude Code | `CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md`、项目规则目录及项目内 Markdown 或文本引用。结合会话版本读取可识别的配置层、`claudeMdExcludes` 和新版 AGENTS.md 插件设置。可选 hook 提供加载证据。 |
+| DeepSeek Harness | 从本地 zstd 会话头读取会话工作目录，按目录建议项目，规则手动指定。 |
+| Gemini CLI | 从本地聊天 JSON 的目录元数据建议项目。缺少目录时手选项目，规则手动指定。 |
+| WorkBuddy Local | 从本地 SQLite 和 JSONL 获取会话目录，按目录建议项目，规则手动指定。 |
+| Cursor Cloud、GitHub Copilot Tasks、WorkBuddy Cloud | 可为绑定的远程会话手选本机项目和来源。远程目录保留为会话信息。 |
+
+项目空间是本机同源功能。托管面板会提供入口打开本机页面。适用的规则和手选资料的文本、
+相对路径及适用范围会在文件和请求大小上限内传给配置的润色模型。开启上下文选项时，
+润色还会使用选中会话的上下文。续接会使用会话历史。Sidecar 限制跨目录的引用和符号链接，
+并在链接 worktree 中仅发现当前 checkout 的规则。环境变量、启动参数、Desktop 特殊行为、
+外部引用审批及用户级或组织级指令的完整加载行为均超出首版推断范围。
+
+#### 可选的 Claude Code 加载记录
+
+在支持 `InstructionsLoaded` 的 Claude Code 版本中，可把下面的事件并入 Claude Code 用户设置的
+`hooks`。命令应使用本机 Python 3.11+ 的路径，以及当前 checkout 中脚本的绝对路径。
+Sidecar 的 Claude 桥 `home` 应指向同一个 Claude 配置目录。使用自定义 `CLAUDE_CONFIG_DIR`
+时，应同时配置 hook 和桥接所用目录。
+
+```json
+{
+  "hooks": {
+    "InstructionsLoaded": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /absolute/path/to/prompt-sidecar/backend/claude_rule_loads.py"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+记录写在 Claude 配置目录的 `prompt-sidecar/claude-rule-loads/<session-id>/`，仅含会话、
+工作目录、transcript、规则路径和摘要。摘要来自异步 hook 执行时磁盘上的版本。
+Sidecar 仅在记录和当前会话、目录、transcript 及规则版本一致，且满足本次路径条件时，
+把规则标为「Agent 已加载」。安装 hook 前已加载的规则仍按文件和配置推断。
+
 ## 项目目录
 
 ```text
