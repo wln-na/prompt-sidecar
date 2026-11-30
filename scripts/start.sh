@@ -42,9 +42,20 @@ fi
 if [ -z "${CODEX_BIN:-}" ]; then
     CODEX_BIN="$(command -v codex 2>/dev/null || true)"
 fi
-if [ -z "$CODEX_BIN" ] || [ ! -x "$CODEX_BIN" ]; then
-    echo "Codex executable not found. Set CODEX_BIN explicitly." >&2
+if [ -n "$CODEX_BIN" ] && [ ! -x "$CODEX_BIN" ]; then
+    echo "Configured Codex executable is not executable: $CODEX_BIN" >&2
     exit 1
+fi
+if [ -z "$CODEX_BIN" ]; then
+    echo "Codex CLI not found; the Codex bridge will be unavailable. Other bridges remain usable."
+fi
+
+# Enable permission-free delivery into live Claude Code sessions: install the
+# inbox-socket hook plugin and set crossSessionInbound. Best effort — a failure
+# here must not stop the connector, which still works via CLI resume.
+if [ "${PROMPT_SIDECAR_SKIP_CLAUDE_SETUP:-0}" != "1" ]; then
+    "$ROOT_DIR/scripts/setup-claude-inbox.sh" || \
+        echo "Claude Code inbox setup did not complete; sending falls back to CLI resume." >&2
 fi
 
 if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 && \

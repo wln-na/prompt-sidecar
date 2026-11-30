@@ -12,6 +12,9 @@ for tool in "$PYTHON_BIN" node gitleaks; do
     fi
 done
 
+# Child scripts also use PYTHON_BIN as an executable path, not only a PATH lookup.
+PYTHON_BIN="$("$PYTHON_BIN" -c 'import sys; print(sys.executable)')"
+
 "$PYTHON_BIN" -c '
 try:
     from compression import zstd
@@ -22,16 +25,5 @@ except ImportError:
         raise SystemExit("DSH tests require zstandard: install requirements/test.txt")
 '
 
-PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -m unittest discover -s tests -v
-for test_file in tests/test_*.js; do
-    node "$test_file"
-done
-for source_file in frontend/app.js dsh-plugin/prompt-sidecar-bridge/index.js; do
-    node --check "$source_file"
-done
-for source_file in scripts/start.sh scripts/stop.sh scripts/check.sh scripts/secret-scan.sh \
-    .githooks/pre-push; do
-    bash -n "$source_file"
-done
-git diff --check
-bash scripts/secret-scan.sh
+export PYTHON_BIN
+exec node "$ROOT_DIR/scripts/with-temp.mjs" -- bash "$ROOT_DIR/scripts/lib/check-suite.sh"

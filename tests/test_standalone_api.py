@@ -47,6 +47,19 @@ class StandaloneApiTests(unittest.TestCase):
             "send": True,
             "send_modes": ["queue", "steer"],
             "model_selection": server.fixed_model_selection("fixture-model", "Fixture"),
+            "session_creation": {"supported": True, "model_discovery": True},
+        }
+        self.bridge.list_models.return_value = {
+            "models": [{"id": "fixture-model", "label": "Fixture"}],
+            "default_model_id": "fixture-model",
+        }
+        self.bridge.create_session.return_value = {
+            "session_id": "new-session",
+            "session_title": "New session",
+            "cwd": "/fixture",
+            "model_id": "fixture-model",
+            "model_source": "thread/start",
+            "model_timestamp": "",
         }
         self.bridge.send.return_value = {"accepted": True, "queue_id": "fixture-receipt"}
         self.resolve = self.enterContext(patch.object(
@@ -83,6 +96,73 @@ class StandaloneApiTests(unittest.TestCase):
         self.assertTrue(result["api_base"].startswith("http://127.0.0.1:"))
         self.assertIn("sessions", result["capabilities"])
 
+    def test_theme_bootstrap_is_served_as_javascript(self) -> None:
+        connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=5)
+        try:
+            connection.request("GET", "/theme.js")
+            response = connection.getresponse()
+            content = response.read().decode("utf-8")
+            self.assertEqual(response.status, 200)
+            self.assertIn("application/javascript", response.getheader("Content-Type"))
+            self.assertIn("prompt-sidecar-theme-v1", content)
+        finally:
+            connection.close()
+
+    def test_install_status_reports_managed_marker(self) -> None:
+        state_path = self.config_path.parent / "install-state.json"
+        state_path.write_text(json.dumps({
+            "install_mode": "managed-copy",
+            "source_dir": "/fixture/prompt-sidecar",
+            "installed_at": "2026-11-20T00:00:00+00:00",
+            "version": "0.4.0",
+        }), encoding="utf-8")
+        with patch.object(server, "install_state_path", return_value=state_path):
+            result = server.install_status()
+        self.assertTrue(result["installed"])
+        self.assertTrue(result["marker_detected"])
+        self.assertEqual(result["install_mode"], "managed-copy")
+        self.assertEqual(result["source_dir"], "/fixture/prompt-sidecar")
+        self.assertIn("install-local.sh", result["installer_url"])
+
+    def test_discovery_endpoint_returns_agent_session_summary(self) -> None:
+        discovery = {
+            "ok": True,
+            "agents": [{"source": "codex", "detected": True, "session_count": 2}],
+            "detected_count": 1,
+            "session_count": 2,
+        }
+        with patch.object(server, "discover_agents", return_value=discovery):
+            status, result = self.request("GET", "/api/discovery")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["agents"][0]["source"], "codex")
+        self.assertEqual(result["session_count"], 2)
+
+    def test_discovery_marks_enabled_agents_and_manual_paths(self) -> None:
+        statuses = {
+            "codex": {"health": {"available": True, "status": "ready"}, "capabilities": {}},
+            "claude": {"health": {"available": False, "status": "unavailable"}, "capabilities": {}},
+            "openhands": {"health": {"available": False, "status": "disabled"}, "capabilities": {}},
+        }
+        config = {"bridges": {
+            "codex": {"enabled": True, "adapter": "codex", "label": "Codex", "home": "/tmp/codex"},
+            "claude": {"enabled": True, "adapter": "claude", "label": "Claude", "home": "/tmp/claude"},
+            "openhands": {"enabled": False, "adapter": "openhands", "label": "OpenHands", "endpoint": "http://127.0.0.1:3000"},
+        }}
+        sessions = [
+            {"source": "codex", "session_id": "one", "title": "One", "updated_at": "now"},
+            {"source": "codex", "session_id": "two", "title": "Two", "updated_at": "later"},
+        ]
+        with patch.object(server, "bridge_statuses", return_value=statuses), \
+                patch.object(server, "list_all_sessions", return_value=sessions), \
+                patch.object(server, "load_sidecar_config", return_value=config):
+            result = server.discover_agents()
+        by_source = {item["source"]: item for item in result["agents"]}
+        self.assertEqual(by_source["codex"]["session_count"], 2)
+        self.assertTrue(by_source["codex"]["detected"])
+        self.assertEqual(by_source["claude"]["configured_path"], "/tmp/claude")
+        self.assertIn("claude", result["manual_path_sources"])
+        self.assertFalse(by_source["openhands"]["enabled"])
+
     def test_hosted_panel_preflight_returns_cors_contract(self) -> None:
         origin = "https://app.promptsidecar.com"
         with patch.object(server, "panel_allowed_origins", return_value={origin}):
@@ -113,6 +193,26 @@ class StandaloneApiTests(unittest.TestCase):
         self.assertEqual(result["session_id"], "session-one")
         context.assert_called_once_with(session_id="session-one")
         self.resolve.assert_not_called()
+
+    def test_codex_models_are_read_from_the_bridge_catalog(self) -> None:
+        status, result = self.request("GET", "/api/models?source=codex")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["default_model_id"], "fixture-model")
+        self.assertEqual(result["models"][0]["label"], "Fixture")
+        self.bridge.list_models.assert_called_once()
+
+    def test_create_session_uses_selected_model_and_returns_new_binding(self) -> None:
+        status, result = self.request("POST", "/api/sessions/new", {
+            "source": "codex",
+            "model_id": "fixture-model",
+            "cwd": "/fixture",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(result["session_id"], "new-session")
+        self.bridge.create_session.assert_called_once_with(
+            model_id="fixture-model",
+            cwd="/fixture",
+        )
 
     def test_send_retains_queue_and_steer_with_effective_model(self) -> None:
         for mode in ("queue", "steer"):
@@ -149,7 +249,7 @@ class StandaloneApiTests(unittest.TestCase):
         }
         with patch.object(server, "call_model", return_value=json.dumps(analysis)) as model:
             status, result = self.request("POST", "/api/next-step", {
-                "source": "codex", "session_id": "session-one",
+                "source": "dsh", "session_id": "session-one",
             })
         self.assertEqual(status, 200)
         self.assertEqual(result["status"], "in_progress")
@@ -157,6 +257,17 @@ class StandaloneApiTests(unittest.TestCase):
         self.assertEqual(result["cwd"], "/fixture")
         self.assertIn(self.packet["context"], model.call_args.args[0])
         self.bridge.send.assert_not_called()
+
+    def test_context_based_next_step_uses_selected_model(self) -> None:
+        analysis = {"status": "ready", "recommended_next_step": {"title": "Verify"}}
+        with patch.object(server, "call_model", return_value=json.dumps(analysis)) as model:
+            status, result = self.request("POST", "/api/next-step", {
+                "source": "dsh", "session_id": "session-one",
+                "polish_provider": "custom", "polish_model": "fast",
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(model.call_args.kwargs, {"provider_name": "custom", "model_id": "fast"})
+        self.assertEqual((result["polish_provider"], result["polish_model"]), ("custom", "fast"))
 
     def test_next_step_without_context_does_not_call_model(self) -> None:
         self.bridge.build_context_packet.return_value = {"context": "", "messages": []}
@@ -178,6 +289,24 @@ class StandaloneApiTests(unittest.TestCase):
         self.assertIn("explicit task evidence", model.call_args.args[0])
         self.assertEqual(result["source"], "codex")
 
+    def test_next_step_ignores_cached_context_for_a_bound_session(self) -> None:
+        analysis = {"status": "ready", "recommended_next_step": {"title": "Verify"}}
+        self.bridge.build_context_packet.return_value = {
+            **self.packet,
+            "context": "latest session evidence",
+        }
+        with patch.object(server, "call_model", return_value=json.dumps(analysis)) as model:
+            status, result = self.request("POST", "/api/next-step", {
+                "source": "dsh",
+                "session_id": "session-one",
+                "context": "stale frontend cache",
+            })
+        self.assertEqual(status, 200)
+        self.assertIn("latest session evidence", model.call_args.args[0])
+        self.assertNotIn("stale frontend cache", model.call_args.args[0])
+        self.bridge.build_context_packet.assert_called_once_with("session-one")
+        self.bridge.send.assert_not_called()
+
     def test_config_read_and_save_use_only_bridge_settings(self) -> None:
         status, result = self.request("GET", "/api/config")
         self.assertEqual(status, 200)
@@ -190,6 +319,103 @@ class StandaloneApiTests(unittest.TestCase):
         self.assertEqual(set(result), {"ok", "bridges"})
         self.assertFalse(json.loads(self.config_path.read_text())["bridges"]["codex"]["enabled"])
         self.bridge.send.assert_not_called()
+
+    def test_polish_model_catalog_exposes_providers_without_credentials(self) -> None:
+        config = {
+            "model": "active-model",
+            "model_provider": "custom",
+            "model_providers": {
+                "custom": {
+                    "base_url": "http://127.0.0.1:15721/v1",
+                    "experimental_bearer_token": "secret-value",
+                },
+                "cloud": {"base_url": "https://models.example/v1", "env_key": "MODEL_KEY"},
+            },
+        }
+        with patch.object(server, "load_codex_config", return_value=config):
+            result = server.polish_provider_catalog()
+        self.assertEqual(result["active_provider"], "custom")
+        self.assertEqual(result["active_model_id"], "active-model")
+        self.assertTrue(result["providers"][0]["has_auth"])
+        self.assertNotIn("secret-value", str(result))
+
+    def test_unknown_polish_provider_is_rejected(self) -> None:
+        with patch.object(server, "load_codex_config", return_value={
+            "model": "active-model",
+            "model_provider": "custom",
+            "model_providers": {"custom": {"base_url": "http://127.0.0.1:1/v1"}},
+        }):
+            with self.assertRaisesRegex(ValueError, "未知的模型 Provider"):
+                server.load_runtime_config(provider_name="missing", model_id="model")
+
+    def test_provider_model_shapes_are_normalized_without_metadata(self) -> None:
+        names = server.normalize_provider_models({
+            "models": [
+                {"id": "custom/b", "display_name": "B", "base_instructions": "secret"},
+                {"slug": "custom/a", "label": "A"},
+                {"id": "custom/b", "display_name": "duplicate"},
+            ]
+        })
+        self.assertEqual(names, [
+            {"id": "custom/a", "label": "A"},
+            {"id": "custom/b", "label": "B"},
+        ])
+
+    def test_polish_model_catalog_endpoint_reads_provider_models(self) -> None:
+        catalog = {
+            "active_provider": "custom",
+            "active_model_id": "active-model",
+            "providers": [{"id": "custom", "label": "custom", "has_auth": True}],
+        }
+        models = [{"id": "custom/fast", "label": "Fast"}]
+        with patch.object(server, "polish_provider_catalog", return_value=catalog), \
+                patch.object(server, "list_polish_provider_models", return_value=models):
+            status, result = self.request("GET", "/api/polish-models?provider=custom")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["provider"], "custom")
+        self.assertEqual(result["models"], models)
+
+    def test_polish_model_override_reaches_the_model_call(self) -> None:
+        runtime = {
+            "provider": "custom",
+            "model": "custom/fast",
+            "base_url": "http://127.0.0.1:15721/v1",
+            "token": "redacted",
+        }
+        with patch.object(server, "load_runtime_config", return_value=runtime), \
+                patch.object(server, "call_model", return_value="polished") as model:
+            status, result = self.request("POST", "/api/polish", {
+                "draft": "polish this",
+                "use_context": False,
+                "polish_provider": "custom",
+                "polish_model": "custom/fast",
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(result["polish_provider"], "custom")
+        self.assertEqual(result["polish_model"], "custom/fast")
+        self.assertEqual(model.call_args.kwargs, {
+            "provider_name": "custom",
+            "model_id": "custom/fast",
+        })
+
+    def test_polish_model_failure_returns_a_model_specific_error(self) -> None:
+        runtime = {
+            "provider": "custom",
+            "model": "broken-model",
+            "base_url": "http://127.0.0.1:15721/v1",
+            "token": "redacted",
+        }
+        with patch.object(server, "load_runtime_config", return_value=runtime), \
+                patch.object(server, "call_model", side_effect=RuntimeError("model failed")):
+            status, result = self.request("POST", "/api/polish", {
+                "draft": "polish this",
+                "use_context": False,
+                "polish_provider": "custom",
+                "polish_model": "broken-model",
+            })
+        self.assertEqual(status, 502)
+        self.assertEqual(result["error_code"], "polish_model_failed")
+        self.assertEqual(result["polish_model"], "broken-model")
 
     def test_unknown_endpoints_are_not_found(self) -> None:
         for method, path in (

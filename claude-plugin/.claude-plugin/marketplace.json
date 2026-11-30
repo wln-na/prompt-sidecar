@@ -1,0 +1,13 @@
+{
+    "name": "prompt-sidecar",
+    "owner": {
+        "name": "Prompt Sidecar"
+    },
+    "plugins": [
+        {
+            "name": "prompt-sidecar-inbox",
+            "source": "./prompt-sidecar-inbox",
+            "description": "Registers each Claude Code session's inbox socket so Prompt Sidecar can deliver prompts without any macOS Accessibility permission."
+        }
+    ]
+}

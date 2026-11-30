@@ -48,12 +48,53 @@ class ModelDisplayTests(unittest.TestCase):
         ])
         self.assertEqual(packet["model_id"], "")
 
-    def test_codex_new_turn_without_model_clears_old_observation(self) -> None:
+    def test_codex_new_turn_without_model_preserves_latest_observation(self) -> None:
         packet = self.codex_packet([
-            {"type": "turn_context", "payload": {"model": "model-old"}},
+            {
+                "type": "turn_context",
+                "timestamp": "2026-11-18T00:03:00Z",
+                "payload": {"model": "model-last"},
+            },
             {"type": "turn_context", "payload": {}},
         ])
-        self.assertEqual(packet["model_id"], "")
+        self.assertEqual(packet["model_id"], "model-last")
+        self.assertEqual(packet["model_source"], "turn_context")
+        self.assertEqual(packet["model_timestamp"], "2026-11-18T00:03:00Z")
+
+    def test_codex_reads_nested_latest_turn_model(self) -> None:
+        packet = self.codex_packet([
+            {"type": "turn_context", "payload": {"model": "older-model"}},
+            {
+                "type": "turn_context",
+                "timestamp": "2026-11-18T00:04:00Z",
+                "payload": {
+                    "collaboration_mode": {"settings": {"model": "nested-model"}},
+                },
+            },
+        ])
+        self.assertEqual(packet["model_id"], "nested-model")
+        self.assertEqual(
+            packet["model_source"],
+            "turn_context.collaboration_mode.settings.model",
+        )
+
+    def test_codex_reads_compacted_previous_turn_model(self) -> None:
+        packet = self.codex_packet([
+            {
+                "type": "compacted",
+                "timestamp": "2026-11-18T00:04:30Z",
+                "payload": {
+                    "resume_metadata": {
+                        "previous_turn_settings": {"model": "compacted-model"},
+                    },
+                },
+            },
+        ])
+        self.assertEqual(packet["model_id"], "compacted-model")
+        self.assertEqual(
+            packet["model_source"],
+            "compacted.previous_turn_settings.model",
+        )
 
     def test_codex_latest_turn_overrides_previous_model_settings(self) -> None:
         packet = self.codex_packet([

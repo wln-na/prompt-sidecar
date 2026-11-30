@@ -44,14 +44,16 @@ class HttpAccessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             for name in ("config/sidecar.config.json", ".env", ".git/config", "backend/server.py",
-                         "docs/private.html", "public/private.json", "public/.hidden.js"):
+                         "docs/private.html", "public/private.json", "public/.hidden.js",
+                         ".local/tmp/run-fixture/private.json"):
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("private fixture", encoding="utf-8")
             with patch.object(server, "APP_ROOT", root):
                 for name in ("config/sidecar.config.json", ".env", ".git/config",
                              "backend/server.py",
-                             "docs/private.html", "public/private.json", "public/.hidden.js"):
+                             "docs/private.html", "public/private.json", "public/.hidden.js",
+                             ".local/tmp/run-fixture/private.json"):
                     with self.subTest(name=name):
                         status, body = self.get("/" + name)
                         self.assertEqual(status, 404)

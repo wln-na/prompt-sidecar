@@ -30,7 +30,7 @@ def generate_launch_agent(
 ) -> dict:
     template = plistlib.loads(template_path.read_bytes())
     python_path = executable_path(python_bin, "Python")
-    codex_path = executable_path(codex_bin, "Codex")
+    codex_path = executable_path(codex_bin, "Codex") if codex_bin else ""
     project_path = project_dir.expanduser().resolve()
     server_script = project_path / "backend" / "server.py"
     if not server_script.is_file():
@@ -41,7 +41,7 @@ def generate_launch_agent(
     output_log = log_path / "prompt-sidecar.log"
     error_log = log_path / "prompt-sidecar.err.log"
     path_entries = [
-        str(Path(codex_path).parent),
+        str(Path(codex_path).parent) if codex_path else "",
         str(Path(shutil.which("node") or "").parent) if shutil.which("node") else "",
         "/opt/homebrew/bin",
         "/usr/local/bin",
@@ -54,10 +54,11 @@ def generate_launch_agent(
 
     template["Label"] = label
     template["EnvironmentVariables"] = {
-        "CODEX_BIN": codex_path,
         "PATH": ":".join(path_entries),
         "PYTHONUNBUFFERED": "1",
     }
+    if codex_path:
+        template["EnvironmentVariables"]["CODEX_BIN"] = codex_path
     for name in ("CODEX_HOME",):
         value = os.environ.get(name, "").strip()
         if value:
@@ -84,7 +85,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--label", required=True)
     parser.add_argument("--python-bin", required=True)
-    parser.add_argument("--codex-bin", required=True)
+    parser.add_argument("--codex-bin", default="")
     parser.add_argument("--project-dir", type=Path, required=True)
     parser.add_argument("--log-dir", type=Path, required=True)
     parser.add_argument("--port", type=int, default=9876)

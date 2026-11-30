@@ -459,6 +459,7 @@ class ProjectResolver:
             "project": {"root": str(project), "name": project.name,
                         "association": "manual" if manual_root else "suggested"} if project else None,
             "suggested_root": str(session_root or ""),
+            "target_files": [str(path.relative_to(session_root)) for path in self.files] if session_root else [],
             "discovery_inferred": bool(session_root and self.adapter in ("codex", "claude")),
             "target": {"session_id": self.packet.get("session_id", ""),
                        "title": self.packet.get("session_title", ""),

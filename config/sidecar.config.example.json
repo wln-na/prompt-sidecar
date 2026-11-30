@@ -5,6 +5,9 @@
             "https://app.promptsidecar.com"
         ]
     },
+    "orchestrator": {
+        "poll_interval_seconds": 1.0
+    },
     "bridges": {
         "codex": {
             "enabled": true,
@@ -49,7 +52,7 @@
         "claude": {
             "enabled": true,
             "adapter": "claude",
-            "label": "Claude Code",
+            "label": "Claude CLI",
             "transport": "cli",
             "surface": "cli",
             "endpoint": "",
@@ -64,6 +67,26 @@
             "retry_count": 1,
             "home": "~/.claude",
             "bin": "claude"
+        },
+        "claude_desktop": {
+            "enabled": true,
+            "adapter": "claude_desktop",
+            "label": "Claude 桌面 App",
+            "transport": "local",
+            "surface": "local_store",
+            "endpoint": "",
+            "auth_ref": "",
+            "session_binding": "explicit",
+            "read_only": true,
+            "model_selection": {
+                "mode": "bridge_default",
+                "model_id": ""
+            },
+            "timeout_ms": 30000,
+            "retry_count": 0,
+            "home": "~/Library/Application Support/Claude-3p/local-agent-mode-sessions",
+            "sessions_root": "",
+            "app_name": ""
         },
         "workbuddy_local": {
             "enabled": true,
@@ -84,7 +107,8 @@
             "home": "~/.workbuddy",
             "db_path": "~/.workbuddy/workbuddy.db",
             "projects_dir": "~/.workbuddy/projects",
-            "script": ""
+            "bridge_url": "http://127.0.0.1:8767",
+            "token_file": "~/.workbuddy/prompt-sidecar-bridge.token"
         },
         "openclaw": {
             "enabled": false,

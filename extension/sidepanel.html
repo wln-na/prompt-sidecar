@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Prompt Sidecar</title>
+    <link rel="stylesheet" href="./sidepanel.css">
+</head>
+<body>
+    <div id="loading" class="loading" role="status">
+        <span class="mark">P</span>
+        <strong>正在打开 Prompt Sidecar</strong>
+        <span>加载公共面板并连接本机服务...</span>
+    </div>
+    <div id="load-error" class="load-error hidden" role="alert">
+        <strong>面板加载失败</strong>
+        <span>检查网络后重新打开侧边栏。</span>
+        <button id="retry" type="button">重新加载</button>
+    </div>
+    <iframe
+        id="sidecar-frame"
+        title="Prompt Sidecar"
+        src="https://wln-na.github.io/prompt-sidecar/?panel=sidepanel"
+        allow="clipboard-read; clipboard-write">
+    </iframe>
+    <script src="./sidepanel.js"></script>
+</body>
+</html>

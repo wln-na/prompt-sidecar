@@ -1,7 +1,7 @@
 {
     "meta": {
         "title": "Prompt Sidecar 桥接",
-        "description": "在本地启动一个桥接服务，让 Prompt Sidecar 面板可以把润色后的提示词以 queue 或 steer 方式送入 DSH 会话。仅绑定 127.0.0.1，使用 token 文件鉴权。",
+        "description": "在本地启动仅绑定回环地址的桥接服务，为 Prompt Sidecar 提供健康检查和鉴权后的 queue、steer 投递，并支持冷会话自动 resume。",
         "detail": "docs/DETAIL.md"
     }
 }

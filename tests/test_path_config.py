@@ -22,6 +22,7 @@ class PathConfigTests(unittest.TestCase):
         "workbuddy_local": {
             "db_path": "workbuddy.db",
             "projects_dir": "projects",
+            "token_file": "prompt-sidecar-bridge.token",
         },
         "gemini": {"sessions_dir": "tmp"},
         "claude": {"projects_dir": "projects"},

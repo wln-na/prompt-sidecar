@@ -48,6 +48,14 @@ class ProjectApiTests(unittest.TestCase):
                      "draft": "fix the test", "context": "stale browser context"}
         self.use = {"id": "P1", "quote": "Run `pytest -q` after changes.",
                     "requirement": "Run `pytest -q` to verify the fix."}
+        self.enterContext(patch.object(server, "TURN_CONTINUATION", server.TurnContinuation()))
+
+    def enable_turn_continuation(self) -> None:
+        anchor = {"turn_id": "turn-one", "user_request": "Fix the test",
+                  "final_result": "The fix still needs verification.", "evidence": []}
+        snapshot = {"status": "ready", "revision": "rev-one", "anchor": anchor,
+                    "history": [], "turns": [{"turn_id": "turn-one", "user_requests": []}]}
+        self.enterContext(patch.object(self.bridge, "read_turns", return_value=snapshot))
 
     def post(self, path: str, body: dict, headers: dict | None = None) -> tuple[int, dict]:
         connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=5)
@@ -100,6 +108,9 @@ class ProjectApiTests(unittest.TestCase):
         self.assertIn("缺少可核对", str(result["project_space"]["issues"]))
 
     def test_continue_has_its_own_evidence_per_recommendation(self) -> None:
+        capabilities = self.bridge.capabilities()
+        capabilities["turn_continuation"] = {"analysis": False}
+        self.enterContext(patch.object(self.bridge, "capabilities", return_value=capabilities))
         analysis = {"status": "ready", "recommended_next_step": {"title": "Fix it"},
                     "alternatives": ["Inspect only", {"title": "Fix and test", "project_uses": [self.use]}]}
         with patch.object(server, "call_model", return_value=json.dumps(analysis)) as model:
@@ -128,6 +139,110 @@ class ProjectApiTests(unittest.TestCase):
         status, error = self.post("/api/send", send)
         self.assertEqual((status, error["error_code"]), (409, "project_changed"))
         self.send.assert_not_called()
+
+    def test_turn_analysis_uses_project_evidence_and_selected_model(self) -> None:
+        self.enable_turn_continuation()
+        with patch.object(server, "call_model", return_value=json.dumps({
+            "status": "ready", "request_text": "Verify the fix.", "project_uses": [self.use],
+        })) as model:
+            status, result = self.post("/api/next-step", {
+                **self.body, "polish_provider": "custom", "polish_model": "fast",
+            })
+        self.assertEqual((status, result["status"]), (200, "ready"))
+        self.assertIn("The fix still needs verification.", model.call_args.args[0])
+        self.assertIn(self.use["quote"], model.call_args.args[0])
+        self.assertNotIn("stale browser context", model.call_args.args[0])
+        self.assertEqual(model.call_args.kwargs, {"provider_name": "custom", "model_id": "fast"})
+        self.assertEqual(result["project_space"]["uses"], [self.use])
+        for text in (self.use["requirement"], self.use["quote"], str(self.rule)):
+            self.assertIn(text, result["request_text"])
+        self.send.assert_not_called()
+
+    def test_turn_send_rechecks_project_and_preserves_edits(self) -> None:
+        self.enable_turn_continuation()
+        with patch.object(server, "call_model", return_value=json.dumps({
+            "status": "ready", "request_text": "Verify the fix.",
+        })):
+            _, result = self.post("/api/next-step", self.body)
+        send = {**self.body, "analysis_id": result["analysis_id"],
+                "project_fingerprint": result["project_fingerprint"],
+                "message": "  User edit\n\n  "}
+        # Omitting project fields must not bypass the project's original review binding.
+        status, error = self.post("/api/send", {
+            key: value for key, value in send.items()
+            if key not in {"project_fingerprint", "project_space"}
+        })
+        self.assertEqual((status, error["error_code"]), (409, "project_changed"))
+        original_cwd = self.packet["cwd"]
+        other = self.root / "second-worktree"
+        other.mkdir()
+        (other / ".git").touch()
+        self.packet["cwd"] = str(other)
+        status, error = self.post("/api/send", send)
+        self.assertEqual((status, error["error_code"]), (409, "project_changed"))
+        self.packet["cwd"] = original_cwd
+        self.rule.write_text("Run different checks.")
+        status, error = self.post("/api/send", send)
+        self.assertEqual((status, error["error_code"]), (409, "project_changed"))
+        _, updated = self.post("/api/project-space", self.body)
+        status, error = self.post("/api/send", {
+            **send, "project_fingerprint": server.project_fingerprint(updated),
+        })
+        self.assertEqual((status, error["error_code"]), (409, "project_changed"))
+        self.send.assert_not_called()
+        self.rule.write_text(self.use["quote"])
+        status, receipt = self.post("/api/send", send)
+        self.assertEqual((status, receipt["delivery_status"]), (200, "queued"))
+        self.assertEqual(self.send.call_args.args[0]["message"], send["message"])
+
+    def test_turn_without_draft_does_not_claim_project_constraints_were_adopted(self) -> None:
+        self.enable_turn_continuation()
+        with patch.object(server, "call_model", return_value=json.dumps({
+            "status": "completed", "request_text": "", "project_uses": [self.use],
+        })):
+            status, result = self.post("/api/next-step", self.body)
+        self.assertEqual((status, result["status"]), (200, "completed"))
+        self.assertEqual(result["request_text"], "")
+        self.assertEqual(result["project_space"]["uses"], [])
+
+    def test_turn_decision_reanalysis_keeps_project_and_rejects_changed_rules(self) -> None:
+        self.enable_turn_continuation()
+        with patch.object(server, "call_model", return_value=json.dumps({
+            "status": "needs_user_decision", "questions": ["Which scope?"],
+        })) as model:
+            _, initial = self.post("/api/next-step", self.body)
+            answer = {**self.body, "analysis_id": initial["analysis_id"], "answer": "Tests only"}
+            self.rule.write_text("Changed rule.")
+            status, error = self.post("/api/next-step", answer)
+            self.assertEqual((status, error["error_code"]), (409, "project_changed"))
+            model.assert_called_once()
+            self.rule.write_text(self.use["quote"])
+            model.return_value = json.dumps({
+                "status": "ready", "request_text": "Verify the fix.", "project_uses": [self.use],
+            })
+            status, revised = self.post("/api/next-step", answer)
+        self.assertEqual((status, revised["status"]), (200, "ready"))
+        self.assertIn("Tests only", model.call_args.args[0])
+        self.assertIn(self.use["requirement"], revised["request_text"])
+        self.assertEqual(revised["project_fingerprint"], initial["project_fingerprint"])
+
+    def test_project_polish_and_plain_fallback_keep_selected_model(self) -> None:
+        for responses in ([json.dumps({"polished": "Refined.", "project_uses": [self.use]})],
+                          ["Unstructured", "Basic polish"]):
+            with self.subTest(responses=responses), patch.object(
+                server, "load_runtime_config", return_value={"provider": "custom", "model": "fast"},
+            ), patch.object(server, "call_model", side_effect=responses) as model:
+                status, result = self.post("/api/polish", {
+                    **self.body, "polish_provider": "custom", "polish_model": "fast",
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(model.call_count, len(responses))
+                self.assertTrue(all(call.kwargs == {"provider_name": "custom", "model_id": "fast"}
+                                    for call in model.call_args_list))
+                self.assertEqual((result["polish_provider"], result["polish_model"]),
+                                 ("custom", "fast"))
+                if len(responses) == 2:
+                    self.assertNotIn("PROJECT_EVIDENCE", model.call_args.args[0])
 
     def test_hosted_origin_cannot_read_project_files(self) -> None:
         origin = "https://fixture.example"

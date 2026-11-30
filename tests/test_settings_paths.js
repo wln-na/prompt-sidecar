@@ -96,6 +96,23 @@ async function main() {
         assert.equal(payload.bridges[source].home, "/fixture/new-home");
     }
     const { run, elements } = settingsHarness({source: "codex", fields: {home: "/fixture/new"}});
+    assert.equal(
+        run('settingsSourceLabel("workbuddy_local", {adapter: "workbuddy"})'),
+        "WorkBuddy（只读）",
+    );
+    assert.equal(
+        run('settingsSourceLabel("workbuddy", {adapter: "workbuddy", label: "本机 WorkBuddy"})'),
+        "本机 WorkBuddy（只读）",
+    );
+    assert.equal(
+        run('settingsSourceLabel("codex", {adapter: "codex"})'),
+        "Codex",
+    );
+    assert.equal(
+        run('sourceLabel("workbuddy_local")'),
+        "WorkBuddy",
+        "global source labels must remain unchanged",
+    );
     run(`
         var configOffline = true;
         var posted = [];

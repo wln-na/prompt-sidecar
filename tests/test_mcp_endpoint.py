@@ -11,7 +11,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts import prompt_sidecar_mcp as mcp
+from backend import mcp_server as mcp
 
 
 class McpEndpointTests(unittest.TestCase):
