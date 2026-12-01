@@ -19,7 +19,6 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime
 from http import HTTPStatus
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -27,8 +26,8 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 from urllib.request import Request, build_opener, urlopen
 
 from http_transport import (
-    HttpPolicy, LocalHttpHandler, normalized_origin as _normalized_origin,
-    request_path_without_query,
+    HttpPolicy, LocalHttpHandler, LocalThreadingHTTPServer,
+    normalized_origin as _normalized_origin, request_path_without_query,
 )
 from request_errors import RequestError
 from settings_routes import SettingsRoutes, SettingsServices
@@ -6684,7 +6683,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=9876)
     args = parser.parse_args()
     ensure_config_file()
-    server = ThreadingHTTPServer((args.host, args.port), PromptSidecarHandler)
+    server = LocalThreadingHTTPServer((args.host, args.port), PromptSidecarHandler)
     print(f"Prompt Sidecar: http://{args.host}:{args.port}")
     orchestrator = get_orchestrator_service()
     configured_interval = load_sidecar_config().get("orchestrator", {}).get(

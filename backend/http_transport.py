@@ -7,8 +7,9 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any
 from urllib.parse import urlparse, urlsplit
 
@@ -47,6 +48,19 @@ class HttpPolicy:
 
     app_root: Callable[[], Path]
     allowed_origins: Callable[[], set[str]]
+
+
+class LocalThreadingHTTPServer(ThreadingHTTPServer):
+    """Loopback HTTP server that never blocks startup on reverse DNS."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
 
 
 class LocalHttpHandler(BaseHTTPRequestHandler):

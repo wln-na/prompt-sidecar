@@ -11,7 +11,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from http_transport import HttpPolicy, LocalHttpHandler
+from http_transport import HttpPolicy, LocalHttpHandler, LocalThreadingHTTPServer
 from request_errors import RequestError
 
 
@@ -93,6 +93,12 @@ class HttpTransportTests(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertEqual(self.request(httpd, path)[0], 404)
             self.assertEqual(self.request(httpd, "/api/project")[0], 200)
+
+    def test_server_bind_does_not_require_reverse_dns(self) -> None:
+        httpd = LocalThreadingHTTPServer(("127.0.0.1", 0), LocalHttpHandler)
+        self.addCleanup(httpd.server_close)
+        self.assertEqual(httpd.server_name, "127.0.0.1")
+        self.assertGreater(httpd.server_port, 0)
 
     def test_preflight_enforces_local_request_before_cors_headers(self) -> None:
         httpd = self.start_server(Path("/unused"), {"https://panel.example"})
