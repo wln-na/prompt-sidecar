@@ -221,3 +221,12 @@ test("application consumes the frontend model modules when present", () => {
     assert.deepEqual(parsed.channels.sort(), ["claude", "claude_desktop"]);
     assert.deepEqual(parsed.groups, [2]);
 });
+
+test("application fails closed instead of duplicating module fallbacks", () => {
+    const app = fs.readFileSync(path.join(__dirname, "../frontend/app.js"), "utf8");
+    assert.match(app, /Prompt Sidecar frontend modules failed to load/);
+    assert.doesNotMatch(app, /bridgePayloadFallback/);
+    assert.doesNotMatch(app, /if \(SessionModelApi\)/);
+    assert.doesNotMatch(app, /if \(SettingsModelApi\)/);
+    assert.doesNotMatch(app, /if \(PlanModelApi\)/);
+});

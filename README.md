@@ -215,7 +215,7 @@ prompt-sidecar/
 │   └── prompt_sidecar_mcp.py     # MCP 旧启动路径的兼容入口
 ├── requirements/test.txt         # Python 测试依赖
 ├── tests/                        # 后端、前端、桥接和脚本回归测试
-├── .github/workflows/            # Pages 部署与侧边栏扩展打包
+├── .github/workflows/            # 完整检查、Pages 部署与侧边栏扩展打包
 ├── .githooks/pre-push            # 推送前检查
 ├── .gitignore
 └── README.md
@@ -301,6 +301,10 @@ macOS 安装与集成目录按需生成：
 `PROMPT_SIDECAR_SOURCE_DIR` 和 `PROMPT_SIDECAR_INSTALL_STATE` 覆盖相应位置。
 后端读取自定义安装状态时也需要 `PROMPT_SIDECAR_INSTALL_STATE`。
 安装根目录的覆盖不会自动迁移日志、提示词 profile 或 Claude 登记表。
+
+独立安装的 `managed-copy` 更新现有 checkout 前会要求工作区干净、当前分支为 `main`，
+并且本地 HEAD 只能是 `origin/main` 的祖先；脏工作区、非 `main` 分支或本地提交都会让
+安装器拒绝更新，不会执行 `reset --hard` 覆盖本地修改。
 
 Claude inbox 设置脚本还会更新 `~/.claude/settings.json`，存在旧文件且需要改动时
 备份为 `settings.json.bak`。可分别用 `PROMPT_SIDECAR_CLAUDE_SETTINGS` 和
@@ -448,8 +452,8 @@ Local。Web、Local 和 Side Panel 是独立发布物；更新前端会重新部
 ### Side Panel 扩展
 
 `extension/` 是 Chromium Manifest V3 扩展。它通过 `side_panel.default_path` 打开本地
-扩展页，再嵌入 `https://wln-na.github.io/prompt-sidecar/`。侧边栏页面的请求来源仍是
-GitHub Pages，因此继续使用现有 loopback CORS 和 Allowlist。
+扩展页，再嵌入 `https://app.promptsidecar.com/`。侧边栏页面的请求来源是独立域名，
+因此继续使用现有 loopback CORS 和 Allowlist。
 
 开发版安装：
 
@@ -470,20 +474,20 @@ GitHub Pages，因此继续使用现有 loopback CORS 和 Allowlist。
 
 推送 `extension/**` 后，`.github/workflows/package-extension.yml` 会验证并生成可下载的
 Actions artifact。扩展或打包脚本变更也会触发 Pages 部署，将 zip 发布到
-`https://wln-na.github.io/prompt-sidecar/prompt-sidecar-side-panel.zip`，接入向导提供直接
+`https://app.promptsidecar.com/prompt-sidecar-side-panel.zip`，接入向导提供直接
 下载。当前版本尚未提交 Chrome Web Store 或 Edge Add-ons，正式商店安装仍是 **未验证**。
 
 如果面板和连接器使用不同端口，可以通过 `api` 查询参数指定本机 API，例如：
 
 ```text
-https://wln-na.github.io/prompt-sidecar/?api=http%3A%2F%2F127.0.0.1%3A9876
+https://app.promptsidecar.com/?api=http%3A%2F%2F127.0.0.1%3A9876
 ```
 
 `api` 只接受 HTTP(S) loopback 地址；未指定时，本机页面使用当前来源，远程 HTTPS 面板
 默认尝试 `http://127.0.0.1:9876`。面板启动时先请求 `/api/bootstrap`，确认本机连接器
 在线后再读取桥接和会话。
 
-本机连接器默认允许 GitHub Pages 和示例自定义域来源。自部署面板需要在
+本机连接器默认只允许独立面板域 `https://app.promptsidecar.com`。自部署面板需要在
 `config/sidecar.config.json` 的 `panel.allowed_origins` 中加入完整来源，或设置环境变量：
 
 ```bash
@@ -499,12 +503,14 @@ Prompt Sidecar 服务端。
 
 仓库提供 `.github/workflows/deploy-pages.yml`，会把 `frontend/` 发布为 GitHub Pages
 静态站点。工作流运行成功后，在仓库 Settings → Pages 中确认 Source 使用 GitHub
-Actions。GitHub Pages 会提供免费的项目子域名
-`https://wln-na.github.io/prompt-sidecar/`，不需要购买域名或配置 DNS。
+Actions。
 
-如果以后购买自己的域名，再在 Pages 的 Custom domain 中配置，例如
-`app.promptsidecar.com`，并在域名服务商添加 CNAME 记录。仅提交 `CNAME` 文件不会自动
-完成自定义域名配置。
+项目子域名 `https://wln-na.github.io/prompt-sidecar/` 与同一 GitHub 账号下的其他
+Pages 项目共享 origin，不能作为本机连接器的默认信任来源。生产面板应在 Pages 的
+Custom domain 中绑定独立域名 `app.promptsidecar.com`，并在域名服务商添加 CNAME 记录；
+本机连接器默认只信任这个独立 origin。仅提交 `CNAME` 文件不会自动完成自定义域名配置。
+若确实要使用共享 Pages origin，必须显式加入本机 `panel.allowed_origins`，并了解该
+origin 下的其他页面也能访问 loopback API。
 
 自定义域名的 DNS 记录示例：
 
@@ -662,8 +668,9 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -v
 PYTHON_BIN=.venv/bin/python bash scripts/check.sh
 ```
 
-当前没有仓库级 formatter 或 linter 配置。`.github/workflows/` 提供 Pages 部署和
-侧边栏扩展打包，未运行上述完整回归；本地通过不能替代目标仓库的审查要求。
+当前没有仓库级 formatter 或 linter 配置。`.github/workflows/check.yml` 在 push、
+pull request 和手动触发时运行同一个 `scripts/check.sh`；Pages 部署和扩展打包仍由另外
+两个工作流负责。CI 通过不能替代真实宿主、浏览器或发布环境验收。
 
 ## Bridge Registry
 

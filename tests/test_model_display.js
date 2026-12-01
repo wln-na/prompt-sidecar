@@ -2,6 +2,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const sessionModelModule = require("../frontend/modules/session_model.js");
+const settingsModelModule = require("../frontend/modules/settings_model.js");
+const planModelModule = require("../frontend/modules/plan_model.js");
 
 function element() {
     const classes = new Set();
@@ -24,6 +27,9 @@ function element() {
 
 const elements = new Map();
 const sandbox = vm.createContext({
+    PromptSidecarSessionModel: sessionModelModule,
+    PromptSidecarSettingsModel: settingsModelModule,
+    PromptSidecarPlanModel: planModelModule,
     document: {
         querySelector(selector) {
             if (!elements.has(selector)) elements.set(selector, element());

@@ -137,6 +137,7 @@ class StandaloneApiTests(unittest.TestCase):
         self.assertEqual(result["install_mode"], "managed-copy")
         self.assertEqual(result["source_dir"], "/fixture/prompt-sidecar")
         self.assertIn("install-local.sh", result["installer_url"])
+        self.assertEqual(result["panel_url"], "https://app.promptsidecar.com/")
 
     def test_discovery_endpoint_returns_agent_session_summary(self) -> None:
         discovery = {

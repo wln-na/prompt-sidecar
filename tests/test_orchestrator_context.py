@@ -96,14 +96,14 @@ class OrchestratorContextTests(unittest.TestCase):
         self.item = {
             **self.item,
             "write_paths": ["backend/server.py", ".env", "/private/secret.txt"],
-            "notes": "C:/Users/linda/private/token",
+            "notes": "C:/Users/example-user/private/token",
         }
         envelope = self.envelope()
         encoded = json.dumps(envelope)
         self.assertIn("backend/server.py", encoded)
         self.assertNotIn(".env", encoded)
         self.assertNotIn("/private/secret.txt", encoded)
-        self.assertNotIn("C:/Users/linda/private/token", encoded)
+        self.assertNotIn("C:/Users/example-user/private/token", encoded)
 
     def test_approval_policy_is_explicit_in_envelope(self) -> None:
         self.item = {**self.item, "actions": ["publish"], "write_paths": []}

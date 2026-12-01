@@ -6,6 +6,9 @@ const { test } = require("node:test");
 
 const appPath = path.join(__dirname, "../frontend/app.js");
 const app = fs.readFileSync(appPath, "utf8");
+const sessionModelModule = require("../frontend/modules/session_model.js");
+const settingsModelModule = require("../frontend/modules/settings_model.js");
+const planModelModule = require("../frontend/modules/plan_model.js");
 const html = fs.readFileSync(path.join(__dirname, "../frontend/index.html"), "utf8");
 const styles = fs.readFileSync(path.join(__dirname, "../frontend/styles.css"), "utf8");
 
@@ -292,6 +295,9 @@ async function harness({
     let nextTimerId = 0;
     const sandbox = vm.createContext({
         URL, URLSearchParams,
+        PromptSidecarSessionModel: sessionModelModule,
+        PromptSidecarSettingsModel: settingsModelModule,
+        PromptSidecarPlanModel: planModelModule,
         navigator: { clipboard },
         document: {
             querySelector: (selector) => elements.get(selector) || null,
@@ -1677,27 +1683,40 @@ for (const [status, label] of [
     });
 }
 
-for (const status of ["in_progress", "insufficient_context"]) {
-    test(`next-step transient ${status} retries after the target turn settles`, async () => {
-        const h = await harness();
-        let calls = 0;
-        h.routes.set("POST /api/next-step", () => {
-            calls += 1;
-            return calls === 1 ? nextStepResponse({ status }) : nextStepResponse();
-        });
-        await h.click("#next-step-analyze");
-        assert.equal(h.requests("/api/next-step").length, 1);
-        assert.match(h.elements.get("#next-step-status").textContent, /自动重试/);
-        assert.equal(h.elements.get("#next-step-analyze").disabled, true);
-        const retry = [...h.timers.values()].find((timer) => timer.delay === 1500);
-        assert.ok(retry, "transient analysis schedules one bounded retry");
-        await retry.callback();
-        await h.flush();
-        assert.equal(h.requests("/api/next-step").length, 2);
-        assert.equal(h.elements.get("#result").value, "继续验证");
-        assert.equal(h.elements.get("#next-step-analyze").disabled, false);
+test("next-step in_progress retries after the target turn settles", async () => {
+    const h = await harness();
+    let calls = 0;
+    h.routes.set("POST /api/next-step", () => {
+        calls += 1;
+        return calls === 1
+            ? nextStepResponse({ status: "in_progress" })
+            : nextStepResponse();
     });
-}
+    await h.click("#next-step-analyze");
+    assert.equal(h.requests("/api/next-step").length, 1);
+    assert.match(h.elements.get("#next-step-status").textContent, /自动重试/);
+    assert.equal(h.elements.get("#next-step-analyze").disabled, true);
+    const retry = [...h.timers.values()].find((timer) => timer.delay === 1500);
+    assert.ok(retry, "in-progress analysis schedules one bounded retry");
+    await retry.callback();
+    await h.flush();
+    assert.equal(h.requests("/api/next-step").length, 2);
+    assert.equal(h.elements.get("#result").value, "继续验证");
+    assert.equal(h.elements.get("#next-step-analyze").disabled, false);
+});
+
+test("next-step insufficient context stops without automatic retries", async () => {
+    const h = await harness();
+    h.routes.set("POST /api/next-step", () => nextStepResponse({
+        status: "insufficient_context",
+    }));
+    await h.click("#next-step-analyze");
+    assert.equal(h.requests("/api/next-step").length, 1);
+    assert.match(h.elements.get("#next-step-status").textContent, /信息不足/);
+    assert.match(h.elements.get("#next-step-status").textContent, /补充上下文后手动重试/);
+    assert.equal(h.elements.get("#next-step-analyze").disabled, false);
+    assert.equal([...h.timers.values()].some((timer) => timer.delay === 1500), false);
+});
 
 test("switching during submit clears the draft and ignores a late stale receipt", async () => {
     const h = await harness();

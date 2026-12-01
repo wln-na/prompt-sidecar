@@ -36,6 +36,50 @@ EOF
     esac
 done
 
+prompt_sidecar_update_managed_checkout() {
+    local source_dir="$1"
+    if [ ! -d "$source_dir/.git" ]; then
+        echo "Managed checkout is not a Git repository: $source_dir" >&2
+        return 1
+    fi
+    local status
+    if ! status="$(git -C "$source_dir" status --porcelain --untracked-files=normal)"; then
+        echo "Could not inspect managed checkout status: $source_dir" >&2
+        return 1
+    fi
+    if [ -n "$status" ]; then
+        echo "Refusing to update managed checkout with local changes: $source_dir" >&2
+        return 1
+    fi
+    local branch
+    if ! branch="$(git -C "$source_dir" symbolic-ref --quiet --short HEAD)"; then
+        echo "Refusing to update detached managed checkout: $source_dir" >&2
+        return 1
+    fi
+    if [ "$branch" != "main" ]; then
+        echo "Refusing to update managed checkout on non-main branch: $branch" >&2
+        return 1
+    fi
+    if ! git -C "$source_dir" fetch --no-tags origin main; then
+        echo "Could not fetch origin/main for managed checkout: $source_dir" >&2
+        return 1
+    fi
+    local head target
+    if ! head="$(git -C "$source_dir" rev-parse --verify HEAD)"; then
+        echo "Managed checkout has no committed HEAD: $source_dir" >&2
+        return 1
+    fi
+    if ! target="$(git -C "$source_dir" rev-parse --verify origin/main)"; then
+        echo "Managed checkout has no origin/main after fetch: $source_dir" >&2
+        return 1
+    fi
+    if ! git -C "$source_dir" merge-base --is-ancestor "$head" "$target"; then
+        echo "Refusing to update managed checkout with local commits: $source_dir" >&2
+        return 1
+    fi
+    git -C "$source_dir" merge --ff-only origin/main
+}
+
 if [ "$(uname -s)" != "Darwin" ]; then
     echo "This installer currently supports macOS only." >&2
     echo "Run 'python3 backend/server.py' from a source checkout on other platforms." >&2
@@ -79,8 +123,7 @@ if [ "$INSTALL_MODE" = "managed-copy" ]; then
     fi
     mkdir -p "$INSTALL_ROOT"
     if [ -d "$SOURCE_DIR/.git" ]; then
-        git -C "$SOURCE_DIR" fetch --depth 1 origin main
-        git -C "$SOURCE_DIR" reset --hard origin/main
+        prompt_sidecar_update_managed_checkout "$SOURCE_DIR"
     else
         if [ -e "$SOURCE_DIR" ]; then
             echo "Install directory exists but is not a Git checkout: $SOURCE_DIR" >&2

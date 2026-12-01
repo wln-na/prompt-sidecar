@@ -30,6 +30,11 @@ class LocalInstallerTests(unittest.TestCase):
         self.assertIn("Dry run complete", result.stdout)
         self.assertNotIn("LaunchAgent", result.stderr)
 
+    def test_installer_uses_safe_managed_checkout_updates(self) -> None:
+        script = (ROOT / "scripts" / "install-local.sh").read_text(encoding="utf-8")
+        self.assertIn("prompt_sidecar_update_managed_checkout", script)
+        self.assertNotIn("reset --hard", script)
+
     def test_extension_manifest_is_valid_json(self) -> None:
         manifest = json.loads(
             (ROOT / "extension" / "manifest.json").read_text(encoding="utf-8")
@@ -94,6 +99,82 @@ class LocalInstallerTests(unittest.TestCase):
             self.assertIn("regular file", result.stderr)
             self.assertFalse((checkout / "dist").exists())
 
+
+class ManagedCheckoutUpdateTests(unittest.TestCase):
+    def _git(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        command = ["git", *args]
+        if cwd is not None:
+            command[1:1] = ["-C", str(cwd)]
+        return subprocess.run(command, capture_output=True, text=True, check=True)
+
+    def _fixture(self, root: Path) -> tuple[Path, Path, Path]:
+        source = root / "source"
+        remote = root / "origin.git"
+        target = root / "target"
+        (source / "backend").mkdir(parents=True)
+        (source / "scripts").mkdir(parents=True)
+        self._git("init", "-q", "-b", "main", cwd=source)
+        self._git("config", "user.email", "tests@example.invalid", cwd=source)
+        self._git("config", "user.name", "Tests", cwd=source)
+        (source / "tracked.txt").write_text("version-one\n", encoding="utf-8")
+        (source / "backend" / "server.py").write_text(
+            'APP_VERSION = "0.4.0"\n', encoding="utf-8"
+        )
+        for name, body in {
+            "start.sh": "#!/bin/sh\necho start-stub\n",
+            "stop.sh": "#!/bin/sh\nexit 0\n",
+            "setup-claude-inbox.sh": "#!/bin/sh\nexit 0\n",
+        }.items():
+            path = source / "scripts" / name
+            path.write_text(body, encoding="utf-8")
+            path.chmod(0o755)
+        self._git("add", ".", cwd=source)
+        self._git("commit", "-qm", "initial", cwd=source)
+        self._git("clone", "-q", "--bare", str(source), str(remote))
+        self._git("clone", "-q", str(remote), str(target))
+        self._git("config", "user.email", "tests@example.invalid", cwd=target)
+        self._git("config", "user.name", "Tests", cwd=target)
+        return source, remote, target
+
+    def _run_installer(self, root: Path, source: Path) -> subprocess.CompletedProcess[str]:
+        installer = root / "installer" / "scripts" / "install-local.sh"
+        installer.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts" / "install-local.sh", installer)
+        return subprocess.run(
+            ["bash", str(installer)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={
+                **os.environ,
+                "PROMPT_SIDECAR_SOURCE_DIR": str(source),
+                "PROMPT_SIDECAR_INSTALL_STATE": str(root / "state.json"),
+                "PROMPT_SIDECAR_INSTALL_ROOT": str(root / "install-root"),
+            },
+        )
+
+    def test_refuses_dirty_tracked_files_without_overwriting_them(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, _, target = self._fixture(root)
+            tracked = target / "tracked.txt"
+            tracked.write_text("local change\n", encoding="utf-8")
+            result = self._run_installer(root, target)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("local changes", result.stderr)
+            self.assertEqual(tracked.read_text(encoding="utf-8"), "local change\n")
+
+    def test_clean_checkout_only_fast_forwards_to_origin_main(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, remote, target = self._fixture(root)
+            (source / "tracked.txt").write_text("version-two\n", encoding="utf-8")
+            self._git("add", "tracked.txt", cwd=source)
+            self._git("commit", "-qm", "update", cwd=source)
+            self._git("push", str(remote), "main", cwd=source)
+            result = self._run_installer(root, target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((target / "tracked.txt").read_text(encoding="utf-8"), "version-two\n")
 
 class ClaudeInboxSetupTests(unittest.TestCase):
     """The start-script step that removes the Accessibility requirement."""

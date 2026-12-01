@@ -72,11 +72,14 @@ const state = {
     onboardingBusy: false,
 };
 
-const SessionModelApi = globalThis.PromptSidecarSessionModel || null;
-const SettingsModelApi = globalThis.PromptSidecarSettingsModel || null;
-const PlanModelApi = globalThis.PromptSidecarPlanModel || null;
-const sessionModel = SessionModelApi ? new SessionModelApi.SessionModel(state.sessions) : null;
-const settingsModel = SettingsModelApi ? new SettingsModelApi.SettingsModel() : null;
+const SessionModelApi = globalThis.PromptSidecarSessionModel;
+const SettingsModelApi = globalThis.PromptSidecarSettingsModel;
+const PlanModelApi = globalThis.PromptSidecarPlanModel;
+if (!SessionModelApi || !SettingsModelApi || !PlanModelApi) {
+    throw new Error("Prompt Sidecar frontend modules failed to load");
+}
+const sessionModel = new SessionModelApi.SessionModel(state.sessions);
+const settingsModel = new SettingsModelApi.SettingsModel();
 
 const $ = (selector) => document.querySelector(selector);
 const draftEl = $("#draft");
@@ -485,36 +488,24 @@ function showToast(message) {
 }
 
 function sourceKey(source) {
-    if (SessionModelApi) return SessionModelApi.sourceKey(source);
-    const key = String(source || "generic")
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, "-")
-        .replace(/^-+|-+$/g, "");
-    return key || "generic";
+    return SessionModelApi.sourceKey(source);
 }
 
 // Some sources are channels of the same product; the picker lists one platform for them.
-const SOURCE_PLATFORMS = SessionModelApi?.SOURCE_PLATFORMS
-    || { claude_desktop: "claude" };
-const PLATFORM_LABELS = SessionModelApi?.PLATFORM_LABELS || { claude: "Claude" };
-const CHANNEL_LABELS = SessionModelApi?.CHANNEL_LABELS
-    || { claude: "CLI", claude_desktop: "桌面 App" };
+const SOURCE_PLATFORMS = SessionModelApi.SOURCE_PLATFORMS;
+const PLATFORM_LABELS = SessionModelApi.PLATFORM_LABELS;
+const CHANNEL_LABELS = SessionModelApi.CHANNEL_LABELS;
 
 function sessionPlatform(source) {
-    if (SessionModelApi) return SessionModelApi.sessionPlatform(source);
-    const key = String(source || "").trim();
-    return SOURCE_PLATFORMS[key] || key;
+    return SessionModelApi.sessionPlatform(source);
 }
 
 function platformLabel(platform) {
-    if (SessionModelApi) return SessionModelApi.platformLabel(platform, sourceLabel);
-    return PLATFORM_LABELS[platform] || sourceLabel(platform);
+    return SessionModelApi.platformLabel(platform, sourceLabel);
 }
 
 function channelLabel(source) {
-    if (SessionModelApi) return SessionModelApi.channelLabel(source);
-    return CHANNEL_LABELS[source] || "";
+    return SessionModelApi.channelLabel(source);
 }
 
 function platformChannelCount(platform) {
@@ -1179,22 +1170,14 @@ function updateBindingSummary(title, sessionId, source) {
 }
 
 function latestSessionForSource(source) {
-    if (sessionModel) return sessionModel.latestForSource(source);
-    return state.sessions
-        .filter((session) => session.source === source && session.session_id)
-        .sort((left, right) => Number(right.recency_at || 0) - Number(left.recency_at || 0))[0]
-        || null;
+    return sessionModel.latestForSource(source);
 }
 
 function staleLatestSession() {
     if (!state.sessionId || !state.source) return null;
     const latest = latestSessionForSource(state.source);
     if (!latest || latest.session_id === state.sessionId) return null;
-    const current = sessionModel
-        ? sessionModel.find(state.source, state.sessionId)
-        : state.sessions.find((session) => (
-            session.source === state.source && session.session_id === state.sessionId
-        ));
+    const current = sessionModel.find(state.source, state.sessionId);
     if (current && Number(latest.recency_at || 0) <= Number(current.recency_at || 0)) return null;
     return latest;
 }
@@ -1218,30 +1201,15 @@ function switchToLatestSession() {
 }
 
 function projectName(cwd) {
-    if (SessionModelApi) return SessionModelApi.projectName(cwd);
-    const parts = String(cwd || "").split(/[\\/]/).filter(Boolean);
-    return parts.at(-1) || "未识别项目";
+    return SessionModelApi.projectName(cwd);
 }
 
 function sessionProjectPath(session) {
-    if (SessionModelApi) return SessionModelApi.sessionProjectPath(session);
-    const cwd = String(session.cwd || "").trim().replaceAll("\\", "/");
-    const path = cwd.replace(/\/+$/, "") || (cwd.startsWith("/") ? "/" : "");
-    // A sandbox placeholder is not evidence of a session's project.
-    return ["/", "/var/empty", "/private/var/empty"].includes(path) ? "" : path;
+    return SessionModelApi.sessionProjectPath(session);
 }
 
 function sessionProjectGroups(sessions) {
-    if (sessionModel) return sessionModel.projectGroups(sessions);
-    const projects = new Map();
-    sessions.forEach((session) => {
-        const path = sessionProjectPath(session);
-        if (!projects.has(path)) {
-            projects.set(path, { path, name: projectName(path), sessions: [] });
-        }
-        projects.get(path).sessions.push(session);
-    });
-    return [...projects.values()];
+    return sessionModel.projectGroups(sessions);
 }
 
 function escapeHtml(value) {
@@ -1258,62 +1226,33 @@ function cleanSessionId(value) {
 }
 
 function sessionPlatformSources() {
-    if (sessionModel) return sessionModel.platformSources();
-    const platforms = new Map();
-    state.sessions.forEach((session) => {
-        const platform = sessionPlatform(session.source);
-        if (!platform) return;
-        platforms.set(platform, (platforms.get(platform) || 0) + 1);
-    });
-    const order = ["codex", "claude", "gemini", "cursor", "openhands", "openclaw"];
-    return [...platforms.entries()].sort((a, b) => {
-        const aIndex = order.indexOf(a[0]);
-        const bIndex = order.indexOf(b[0]);
-        if (aIndex !== -1 || bIndex !== -1) {
-            return (aIndex === -1 ? 99 : aIndex) - (bIndex === -1 ? 99 : bIndex);
-        }
-        return platformLabel(a[0]).localeCompare(platformLabel(b[0]));
-    });
+    return sessionModel.platformSources();
 }
 
 const RECENT_SESSIONS_LIMIT = 3;
 const RECENT_SESSIONS_STORAGE_KEY = "prompt-sidecar-recent-limit-v1";
-const platformChannelFilters = sessionModel?.channelFilters || new Map();
-const sessionProjectExpansion = sessionModel?.projectExpansion || new Map();
+const platformChannelFilters = sessionModel.channelFilters;
+const sessionProjectExpansion = sessionModel.projectExpansion;
 let activeProjectConfigPath = null;
 
 function activeChannel(platform = state.sessionSourceFilter) {
-    if (sessionModel) return sessionModel.activeChannel(platform);
-    return platformChannelFilters.get(platform) || null;
+    return sessionModel.activeChannel(platform);
 }
 
 function sessionMatchesPlatform(session, platform, channel) {
-    if (sessionModel) return sessionModel.matches(session, platform, channel);
-    if (platform !== "all" && sessionPlatform(session.source) !== platform) return false;
-    if (channel && (session.source || "") !== channel) return false;
-    return true;
+    return sessionModel.matches(session, platform, channel);
 }
 
 function platformChannels(platform) {
-    if (sessionModel) return sessionModel.channels(platform);
-    const channels = new Map();
-    state.sessions.forEach((session) => {
-        const source = session.source || "";
-        if (!source || sessionPlatform(source) !== platform) return;
-        channels.set(source, (channels.get(source) || 0) + 1);
-    });
-    // Only worth surfacing when the platform really has more than one channel.
-    return channels.size > 1 ? channels : new Map();
+    return sessionModel.channels(platform);
 }
 
 function projectGroupExpanded(path) {
-    if (sessionModel) return sessionModel.isProjectExpanded(path);
-    return sessionProjectExpansion.get(path) !== false;
+    return sessionModel.isProjectExpanded(path);
 }
 
 function setProjectGroupExpanded(group, path, expanded) {
-    if (sessionModel) sessionModel.setProjectExpanded(path, expanded);
-    else sessionProjectExpansion.set(path, expanded);
+    sessionModel.setProjectExpanded(path, expanded);
     const items = group.querySelector(".session-group-items") || group.projectItems;
     items?.classList.toggle("hidden", !expanded);
     const button = group.querySelector('[data-project-action="toggle"]');
@@ -1367,8 +1306,7 @@ function recentSessionsLimit() {
 }
 
 function recentSessions(sessions) {
-    if (sessionModel) return sessionModel.recent(sessions, recentSessionsLimit());
-    return sessions.slice(0, recentSessionsLimit());
+    return sessionModel.recent(sessions, recentSessionsLimit());
 }
 
 function renderSessionPlatforms() {
@@ -1602,38 +1540,12 @@ function settingsSourceLabel(source, bridge = bridgeFor(source)) {
 }
 
 function bridgeChildPathFields(source, bridge) {
-    if (SettingsModelApi) return SettingsModelApi.bridgeChildPathFields(source, bridge);
-    const adapter = String(bridge.adapter || source).trim();
-    return {
-        dsh: ["sessions_dir", "workspace_storage", "token_file"],
-        claude: ["projects_dir"],
-        claude_desktop: ["sessions_root"],
-        workbuddy: ["db_path", "projects_dir", "token_file"],
-        gemini: ["sessions_dir"],
-    }[adapter] || [];
+    return SettingsModelApi.bridgeChildPathFields(source, bridge);
 }
 
 function visibleBridgeFields(source, bridge) {
-    if (SettingsModelApi) {
-        const keys = SettingsModelApi.visibleBridgeFieldKeys(source, bridge);
-        return BRIDGE_FIELDS.filter((field) => keys.has(field.key));
-    }
-    const common = new Set([
-        "adapter", "label", "transport", "surface", "endpoint", "auth_ref",
-        "session_binding", "timeout_ms", "retry_count",
-    ]);
-    const adapter = String(bridge.adapter || source);
-    const surface = String(bridge.surface || "");
-    if (adapter === "codex") common.add("home");
-    if (adapter === "dsh") ["home", "sessions_dir", "workspace_storage", "bridge_url", "token_file"].forEach((key) => common.add(key));
-    if (adapter === "claude") ["home", "projects_dir", "bin", "session_registry"].forEach((key) => common.add(key));
-    if (adapter === "claude_desktop") ["home", "sessions_root", "app_name", "timeout_ms"].forEach((key) => common.add(key));
-    if (adapter === "gemini") ["home", "sessions_dir", "bin"].forEach((key) => common.add(key));
-    if (adapter === "workbuddy" && surface === "local") ["home", "db_path", "projects_dir", "bridge_url", "token_file"].forEach((key) => common.add(key));
-    if (adapter === "workbuddy" && surface === "cloud_task") ["endpoint", "auth_ref"].forEach((key) => common.add(key));
-    if (adapter === "devin") common.add("organization_id");
-    if (adapter === "copilot") ["repo", "api_version"].forEach((key) => common.add(key));
-    return BRIDGE_FIELDS.filter((field) => common.has(field.key));
+    const keys = SettingsModelApi.visibleBridgeFieldKeys(source, bridge);
+    return BRIDGE_FIELDS.filter((field) => keys.has(field.key));
 }
 
 function bridgeFieldsHtml(source, bridge) {
@@ -1655,36 +1567,7 @@ function bridgeFieldsHtml(source, bridge) {
 }
 
 function modelSelectionConfigFor(bridge) {
-    if (SettingsModelApi) return SettingsModelApi.modelSelectionConfig(bridge);
-    const value = bridge && bridge.model_selection && typeof bridge.model_selection === "object"
-        ? bridge.model_selection
-        : {};
-    return {
-        mode: value.mode === "explicit" ? "explicit" : "bridge_default",
-        model_id: String(value.model_id || ""),
-    };
-}
-
-function bridgePayloadFallback(bridges) {
-    const payload = {};
-    Object.entries(bridges).forEach(([source, bridge]) => {
-        const childPaths = new Set(bridgeChildPathFields(source, bridge));
-        const entry = {
-            enabled: bridge.enabled !== false,
-            read_only: bridge.read_only === true,
-        };
-        BRIDGE_FIELDS.forEach(({ key }) => {
-            if (bridge[key] !== undefined && (bridge[key] !== "" || childPaths.has(key))) {
-                entry[key] = bridge[key];
-            }
-        });
-        if (bridge.model_selection && typeof bridge.model_selection === "object") {
-            entry.model_selection = modelSelectionConfigFor(bridge);
-        }
-        if (bridge.auth_ref === "") entry.auth_ref = "";
-        payload[source] = entry;
-    });
-    return payload;
+    return SettingsModelApi.modelSelectionConfig(bridge);
 }
 
 function modelSelectionHtml(source, bridge) {
@@ -2874,12 +2757,8 @@ async function saveSettings() {
         showToast(error.message || "配置不合法");
         return;
     }
-    if (settingsModel) settingsModel.bridges = state.bridges;
-    const bridges = settingsModel
-        ? settingsModel.payload(BRIDGE_FIELDS)
-        : SettingsModelApi
-            ? SettingsModelApi.bridgePayload(state.bridges, BRIDGE_FIELDS)
-            : bridgePayloadFallback(state.bridges);
+    settingsModel.bridges = state.bridges;
+    const bridges = settingsModel.payload(BRIDGE_FIELDS);
     if (!Object.keys(bridges).length) {
         showToast("没有可保存的桥接配置");
         return;
@@ -4420,7 +4299,7 @@ async function polish() {
 const NEXT_STEP_LABELS = {
     ready: "草稿已生成，可以编辑后发送或复制。",
     in_progress: "当前会话仍在处理这一轮。",
-    insufficient_context: "会话中可用的信息不足。",
+    insufficient_context: "会话中可用的信息不足，请补充上下文后手动重试。",
     completed: "当前任务已完成。",
     needs_user_decision: "请在下方填写回答，再重新分析。",
     stale: "会话已有变化，请重新分析。",
@@ -4547,18 +4426,7 @@ function orchestratorStatusLabel(status) {
 
 /** @param {object|null} task Current task. @returns {string[][]} Exact proposed argv lists. */
 function orchestratorVerificationCommands(task) {
-    if (PlanModelApi) return PlanModelApi.verificationCommands(task);
-    const commands = new Map();
-    for (const item of task?.items || []) {
-        if (NEXT_STEP_TERMINAL_STATUSES.has(item.status)) continue;
-        for (const command of Array.isArray(item.verification_commands)
-            ? item.verification_commands : []) {
-            if (!Array.isArray(command) || !command.length || command.some((part) =>
-                typeof part !== "string" || !part || part.includes("\0"))) continue;
-            commands.set(JSON.stringify(command), command);
-        }
-    }
-    return [...commands.values()];
+    return PlanModelApi.verificationCommands(task);
 }
 
 function renderOrchestratorPanel() {
@@ -4831,8 +4699,7 @@ async function recoverOrchestratorRun() {
 }
 
 function activeNextStepTask() {
-    if (PlanModelApi) return PlanModelApi.activeTask(nextStepPlan);
-    return nextStepPlan?.tasks.find((task) => task.id === nextStepPlan.active_task_id);
+    return PlanModelApi.activeTask(nextStepPlan);
 }
 
 function sortedNextStepItems(task) {
@@ -4840,17 +4707,14 @@ function sortedNextStepItems(task) {
     return task?.items || [];
 }
 
-const NEXT_STEP_TERMINAL_STATUSES = PlanModelApi?.TERMINAL_STATUSES
-    || new Set(["completed", "cancelled", "superseded", "skipped"]);
+const NEXT_STEP_TERMINAL_STATUSES = PlanModelApi.TERMINAL_STATUSES;
 
 function isNextStepTerminal(item) {
-    if (PlanModelApi) return PlanModelApi.isTerminal(item);
-    return NEXT_STEP_TERMINAL_STATUSES.has(item?.status);
+    return PlanModelApi.isTerminal(item);
 }
 
 function activeNextStepItems(task) {
-    if (PlanModelApi) return PlanModelApi.activeItems(task);
-    return sortedNextStepItems(task).filter((item) => !isNextStepTerminal(item));
+    return PlanModelApi.activeItems(task);
 }
 
 function nextStepItemReady(task, item) {
@@ -4861,16 +4725,12 @@ function nextStepItemReady(task, item) {
 }
 
 function nextStepPlanLocked() {
-    if (PlanModelApi) {
-        return PlanModelApi.planLocked({
-            planBusy: nextStepPlanBusy,
-            busy: state.busy,
-            sending: state.sending,
-            analysis: nextStepAnalysis,
-        });
-    }
-    return Boolean(nextStepPlanBusy || state.busy || state.sending
-        || nextStepAnalysis?.pending || nextStepAnalysis?.polling);
+    return PlanModelApi.planLocked({
+        planBusy: nextStepPlanBusy,
+        busy: state.busy,
+        sending: state.sending,
+        analysis: nextStepAnalysis,
+    });
 }
 
 function planText(value) {
@@ -5521,7 +5381,7 @@ function startNextStepProgress(analysis) {
 
 function scheduleNextStepAnalysisRetry(analysis) {
     const status = analysis.data?.status;
-    if (!["in_progress", "insufficient_context"].includes(status)) return;
+    if (status !== "in_progress") return;
     const remaining = Number.isInteger(analysis.transientRetries)
         ? analysis.transientRetries
         : NEXT_STEP_TRANSIENT_MAX_RETRIES;

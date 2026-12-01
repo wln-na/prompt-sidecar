@@ -258,7 +258,6 @@ except ImportError:  # pragma: no cover - depends on interpreter version
 DEFAULT_SIDECAR_CONFIG: dict[str, Any] = {
     "panel": {
         "allowed_origins": [
-            "https://wln-na.github.io",
             "https://app.promptsidecar.com",
         ],
     },
@@ -797,7 +796,7 @@ def prompt_preview_payload(
 def panel_allowed_origins() -> set[str]:
     config = load_sidecar_config().get("panel", {})
     configured = config.get("allowed_origins", []) if isinstance(config, dict) else []
-    values = configured if isinstance(configured, list) else [configured]
+    values = list(configured) if isinstance(configured, list) else [configured]
     environment = os.environ.get("PROMPT_SIDECAR_ALLOWED_ORIGINS", "")
     values.extend(environment.split(","))
     return {
@@ -3732,7 +3731,7 @@ def install_status() -> dict[str, Any]:
         "marker_path": str(marker_path),
         "marker_detected": bool(marker),
         "installed_at": str(marker.get("installed_at") or ""),
-        "panel_url": "https://wln-na.github.io/prompt-sidecar/",
+        "panel_url": "https://app.promptsidecar.com/",
         "installer_url": (
             "https://raw.githubusercontent.com/wln-na/prompt-sidecar/main/scripts/install-local.sh"
         ),

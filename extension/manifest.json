@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Prompt Sidecar",
   "short_name": "Sidecar",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Open the Prompt Sidecar panel beside Codex, Claude, DSH, and other desktop agents.",
   "minimum_chrome_version": "116",
   "action": {
@@ -18,6 +18,6 @@
     "sidePanel"
   ],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; frame-src https://wln-na.github.io;"
+    "extension_pages": "script-src 'self'; object-src 'self'; frame-src https://app.promptsidecar.com;"
   }
 }

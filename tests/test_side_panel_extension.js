@@ -12,17 +12,18 @@ const sidepanelScript = fs.readFileSync(path.join(root, "sidepanel.js"), "utf8")
 
 test("side panel extension is a Manifest V3 Chromium package", () => {
     assert.equal(manifest.manifest_version, 3);
+    assert.equal(manifest.version, "0.1.1");
     assert.equal(manifest.side_panel.default_path, "sidepanel.html");
     assert.ok(manifest.permissions.includes("sidePanel"));
     assert.equal(manifest.background.service_worker, "background.js");
-    assert.match(manifest.content_security_policy.extension_pages, /frame-src https:\/\/wln-na\.github\.io/);
+    assert.match(manifest.content_security_policy.extension_pages, /frame-src https:\/\/app\.promptsidecar\.com/);
 });
 
 test("extension action opens the hosted sidecar panel", () => {
     assert.match(background, /setPanelBehavior/);
     assert.match(background, /openPanelOnActionClick:\s*true/);
     assert.match(sidepanel, /id="sidecar-frame"/);
-    assert.match(sidepanel, /https:\/\/wln-na\.github\.io\/prompt-sidecar\/\?panel=sidepanel/);
+    assert.match(sidepanel, /https:\/\/app\.promptsidecar\.com\/\?panel=sidepanel/);
     assert.match(sidepanel, /clipboard-read/);
     assert.match(sidepanelScript, /frame\.src/);
 });
