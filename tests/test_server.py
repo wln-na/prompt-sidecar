@@ -1875,6 +1875,7 @@ class SidecarConfigEndpointTests(unittest.TestCase):
                 {"claude": {"model_selection": {"mode": "explicit", "model_id": " "}}}
             )
 
+        self.enterContext(patch.object(server, "CODEX_BIN", "/usr/bin/true"))
         codex = server.CodexBridge({"read_only": False})
         claude = server.ClaudeBridge(
             {

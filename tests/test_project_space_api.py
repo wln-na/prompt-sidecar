@@ -41,6 +41,7 @@ class ProjectApiTests(unittest.TestCase):
         self.packet = {"session_id": "session-one", "source": "codex", "cwd": str(self.checkout),
                        "session_title": "Fixture task", "context": "fresh bound history"}
         self.bridge = server.CodexBridge({"home": str(self.root / "codex")})
+        self.enterContext(patch.object(server, "CODEX_BIN", "/usr/bin/true"))
         self.enterContext(patch.object(server, "resolve_bridge", return_value=self.bridge))
         self.enterContext(patch.object(self.bridge, "build_context_packet", side_effect=lambda _: self.packet))
         self.send = self.enterContext(patch.object(self.bridge, "send", return_value={"accepted": True}))

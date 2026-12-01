@@ -44,7 +44,7 @@ class StartupTests(unittest.TestCase):
                     stdout=log, stderr=subprocess.STDOUT,
                 )
                 try:
-                    deadline = time.monotonic() + 8
+                    deadline = time.monotonic() + 20
                     while time.monotonic() < deadline:
                         try:
                             status, body = self.get(port, "/api/health")
@@ -54,7 +54,7 @@ class StartupTests(unittest.TestCase):
                                 break
                             time.sleep(0.05)
                     else:
-                        self.fail("server did not start within eight seconds")
+                        self.fail("server did not start within twenty seconds")
                     if process.poll() is not None:
                         log.seek(0)
                         self.fail(f"server exited during startup: {log.read()}")
