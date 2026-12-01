@@ -24,7 +24,9 @@ function groupIsRunning(pid) {
         if (error.code === "ESRCH") {
             return false;
         }
-        throw error;
+        if (error.code !== "EPERM") throw error;
+        // macOS can deny a group liveness probe even for an owned descendant
+        // group. Fall through to ps rather than treating the process as stopped.
     }
     try {
         const rows = execFileSync("/bin/ps", ["-A", "-o", "pgid=,stat="], {
@@ -74,25 +76,29 @@ function processGroupPids(pid) {
  * @returns {void}
  */
 function signalProcessGroup(pid, signal) {
-    try {
-        process.kill(-pid, signal);
-        return;
-    } catch (error) {
-        if (error.code !== "EPERM" && error.code !== "ESRCH") throw error;
-        const pids = processGroupPids(pid);
-        if (pids === null) {
-            if (error.code === "ESRCH") return;
-            throw error;
-        }
+    const pids = processGroupPids(pid);
+    if (pids !== null) {
+        if (!pids.length) return;
         let lastError;
         for (const childPid of pids) {
             try {
                 process.kill(childPid, signal);
             } catch (childError) {
-                if (childError.code !== "ESRCH") lastError = childError;
+                if (childError.code !== "ESRCH") {
+                    console.error(
+                        `with-temp: ${signal} pid ${childPid} in group ${pid}: ${childError.code}`,
+                    );
+                    lastError = childError;
+                }
             }
         }
         if (lastError) throw lastError;
+        return;
+    }
+    try {
+        process.kill(-pid, signal);
+    } catch (error) {
+        if (error.code !== "ESRCH") throw error;
     }
 }
 
