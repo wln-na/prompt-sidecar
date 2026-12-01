@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 
 
@@ -42,6 +43,7 @@ class BridgeSendRequest(TypedDict):
     message: str
     mode: SendMode
     model_id: str
+    resume: NotRequired[bool]
 
 
 class ModelSelectionCapability(TypedDict):
@@ -54,6 +56,63 @@ class ModelSelectionCapability(TypedDict):
     reason: str
 
 
+class SessionCreationCapability(TypedDict):
+    supported: bool
+    model_discovery: bool
+
+
+class TurnContinuationCapability(TypedDict):
+    analysis: bool
+
+
+SkillCatalogScope = Literal["cwd", "session"]
+
+
+class DiscoveredSkill(TypedDict):
+    name: str
+    description: str
+    scope: Literal["project", "platform", "unknown"]
+    source: str
+    enabled: bool | None
+
+
+class TurnAnchor(TypedDict):
+    turn_id: str
+    user_request: str
+    final_result: str
+    evidence: list[str]
+
+
+class TurnHistory(TypedDict):
+    turn_id: str
+    user_request: str
+    final_result: str
+
+
+class TurnObservation(TypedDict):
+    turn_id: str
+    user_requests: list[str]
+    client_ids: NotRequired[list[str]]
+    status: NotRequired[Literal["ready", "in_progress", "insufficient_context"]]
+    final_result: NotRequired[str]
+
+
+class TurnSnapshot(TypedDict):
+    status: Literal["ready", "in_progress", "insufficient_context"]
+    revision: str
+    anchor: TurnAnchor | None
+    history: list[TurnHistory]
+    turns: list[TurnObservation]
+    latest_turn_id: NotRequired[str | None]
+
+
+def empty_turn_snapshot() -> TurnSnapshot:
+    return {
+        "status": "insufficient_context", "revision": "", "anchor": None,
+        "history": [], "turns": [],
+    }
+
+
 class BridgeCapabilities(TypedDict):
     list_sessions: bool
     read_context: bool
@@ -61,12 +120,25 @@ class BridgeCapabilities(TypedDict):
     send_modes: list[str]
     context_mode: ContextMode
     model_selection: ModelSelectionCapability
+    session_creation: NotRequired[SessionCreationCapability]
+    turn_continuation: NotRequired[TurnContinuationCapability]
+    read_only_execution: NotRequired[bool]
 
 
 class BridgeHealth(TypedDict, total=False):
     available: bool | None
     status: str
     message: str
+
+
+class ProjectRuntime(TypedDict, total=False):
+    adapter: str
+    local: bool
+    home: Path
+    reason: str
+    version: str
+    # Optional adapter evidence scoped to the current session: canonical path -> SHA-256.
+    loaded_rules: dict[str, str]
 
 
 class ContextPacket(TypedDict, total=False):
@@ -79,6 +151,7 @@ class ContextPacket(TypedDict, total=False):
     cwd: str
     updated_at: str
     messages: list[dict[str, str]]
+    recent_dialogue: list[dict[str, str]]
     context: str
     char_count: int
     message_count: int
@@ -88,6 +161,7 @@ class ContextPacket(TypedDict, total=False):
     model_source: str
     model_timestamp: str
     metadata_only: NotRequired[bool]
+    agent_version: str
 
 
 class SendResult(TypedDict, total=False):
@@ -95,6 +169,9 @@ class SendResult(TypedDict, total=False):
     mode: str
     queue_id: str
     run_id: str
+    resumed: bool
+    resume_warning: str
+    client_user_message_id: str
     delivery: str
     stop_reason: str
     effective_model: str
@@ -118,6 +195,10 @@ class SessionBridge(ABC):
     def __init__(self, config: BridgeConfig | None = None) -> None:
         self.config = config or {}
 
+    def project_runtime(self, packet: ContextPacket) -> ProjectRuntime:
+        return {"adapter": self.adapter, "local": False,
+                "reason": "当前桥接没有可验证的本机项目路径，可手动关联并指定来源"}
+
     @abstractmethod
     def capabilities(self) -> BridgeCapabilities:
         raise NotImplementedError
@@ -134,9 +215,42 @@ class SessionBridge(ABC):
     def build_context_packet(self, session_id: str | None = None) -> ContextPacket:
         raise NotImplementedError
 
+    def turn_scope(self) -> tuple[str, ...]:
+        """Identify the store and transport that own a turn snapshot."""
+        return (self.source, self.adapter)
+
+    def read_turns(self, session_id: str) -> TurnSnapshot:
+        return empty_turn_snapshot()
+
+    def create_session(
+        self,
+        model_id: str = "",
+        cwd: str = "",
+        title: str = "",
+    ) -> dict[str, Any]:
+        """Create a native worker session when the adapter declares support."""
+        raise NotImplementedError
+
+    def skill_catalog_target(self, packet: ContextPacket) -> tuple[SkillCatalogScope, str] | None:
+        return None
+
+    def skill_catalog_namespace(self) -> tuple[str, ...]:
+        return self.turn_scope()
+
+    def list_skills(self, target: str, *, refresh: bool) -> list[DiscoveredSkill]:
+        raise NotImplementedError
+
     @abstractmethod
     def send(self, request: BridgeSendRequest) -> SendResult:
         raise NotImplementedError
+
+    def send_read_only(self, request: BridgeSendRequest) -> SendResult:
+        """Enforce read-only execution for the entire turn, including resumed sessions.
+
+        Adapters may advertise read_only_execution only after implementing native
+        enforcement here. A prompt instruction or ordinary send is not enforcement.
+        """
+        raise BridgeUnavailableError("Bridge cannot enforce read-only Worker execution")
 
 
 def empty_context_packet(

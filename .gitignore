@@ -10,8 +10,73 @@ launch-agent.plist
 .env.*
 *.token
 .DS_Store
+.local/
+
+# Private signing keys and package-manager credentials.
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+id_rsa
+id_ed25519
+id_ecdsa
+id_dsa
+.npmrc
+.pypirc
+.netrc
+.aws/
+.ssh/
+.gnupg/
+.kube/
+
+# Python tooling caches
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.pyright/
+.hypothesis/
+.tox/
+.nox/
+
+# Node tooling caches
+node_modules/
+.nyc_output/
+/coverage/
+
+# Editor and OS metadata
+._*
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+*~
+Thumbs.db
+Desktop.ini
 
 # Local research, design, planning, and audit material; omit from clean snapshots.
 /docs/
 /public/prototypes/
+/design/prototypes/
 /memory/
+
+# Generated extension and release artifacts.
+/dist/
+
+# Local submission records may contain session identifiers and platform discussions.
+/workbuddy-extension/prompt-sidecar-workbuddy/release/
+
+# Private runtime state, recovery records, worktree backups and temporary workspaces.
+/.local/
+
+# Local debug references and host-source snapshots.
+/.debug/
+
+# Local task plans and delivery state.
+/config/continuation.sqlite3*

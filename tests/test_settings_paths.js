@@ -2,6 +2,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const sessionModelModule = require("../frontend/modules/session_model.js");
+const settingsModelModule = require("../frontend/modules/settings_model.js");
+const planModelModule = require("../frontend/modules/plan_model.js");
 
 function element() {
     return {
@@ -18,6 +21,9 @@ function element() {
 function settingsHarness(fixture) {
     const elements = new Map();
     const sandbox = vm.createContext({
+        PromptSidecarSessionModel: sessionModelModule,
+        PromptSidecarSettingsModel: settingsModelModule,
+        PromptSidecarPlanModel: planModelModule,
         document: {
             querySelector(selector) {
                 if (!elements.has(selector)) elements.set(selector, element());
@@ -96,6 +102,23 @@ async function main() {
         assert.equal(payload.bridges[source].home, "/fixture/new-home");
     }
     const { run, elements } = settingsHarness({source: "codex", fields: {home: "/fixture/new"}});
+    assert.equal(
+        run('settingsSourceLabel("workbuddy_local", {adapter: "workbuddy"})'),
+        "WorkBuddy（只读）",
+    );
+    assert.equal(
+        run('settingsSourceLabel("workbuddy", {adapter: "workbuddy", label: "本机 WorkBuddy"})'),
+        "本机 WorkBuddy（只读）",
+    );
+    assert.equal(
+        run('settingsSourceLabel("codex", {adapter: "codex"})'),
+        "Codex",
+    );
+    assert.equal(
+        run('sourceLabel("workbuddy_local")'),
+        "WorkBuddy",
+        "global source labels must remain unchanged",
+    );
     run(`
         var configOffline = true;
         var posted = [];

@@ -39,6 +39,22 @@ class LaunchEnvironmentTests(unittest.TestCase):
             self.assertNotIn("fixture-only", (root / "agent.plist").read_text())
             self.assertEqual(plist["ProgramArguments"][-1], "9876")
 
+    def test_launch_agent_starts_without_codex_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            plist = generate_launch_agent(
+                template_path=ROOT / "config" / "launch-agent.plist.template",
+                output_path=root / "agent.plist",
+                label="test.prompt-sidecar",
+                python_bin=sys.executable,
+                codex_bin="",
+                project_dir=ROOT,
+                log_dir=root / "logs",
+                port=9876,
+            )
+        self.assertNotIn("CODEX_BIN", plist["EnvironmentVariables"])
+        self.assertEqual(plist["ProgramArguments"][-1], "9876")
+
 
 if __name__ == "__main__":
     unittest.main()

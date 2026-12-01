@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Prompt Sidecar WorkBuddy Bridge</title>
+    <style>
+        body { margin: 0; padding: 24px; font: 14px/1.5 -apple-system, BlinkMacSystemFont, sans-serif; color: #e8eaf0; background: #16181d; }
+        h1 { margin: 0 0 12px; font-size: 18px; }
+        .status { padding: 10px 12px; border-radius: 8px; background: #252934; }
+        .ok { color: #7ee2a8; }
+        .error { color: #ff9b9b; }
+    </style>
+</head>
+<body>
+    <h1>Prompt Sidecar WorkBuddy Bridge</h1>
+    <div id="status" class="status">正在启动原生桥接服务…</div>
+    <script>
+        const extensionId = 'prompt-sidecar-workbuddy'
+        const status = document.getElementById('status')
+        async function activateBridge() {
+            if (!window.wb?.extensions?.invoke) {
+                status.className = 'status error'
+                status.textContent = 'WorkBuddy Extension API 不可用。'
+                return
+            }
+            try {
+                const result = await window.wb.extensions.invoke(extensionId, 'healthCheck')
+                if (!result?.ok) throw new Error(result?.error || 'healthCheck rejected')
+                status.className = 'status ok'
+                status.textContent = `原生桥接已就绪 · v${result.data?.version || ''}`
+            } catch (error) {
+                status.className = 'status error'
+                status.textContent = `启动失败：${error?.message || String(error)}`
+            }
+        }
+        activateBridge()
+    </script>
+</body>
+</html>

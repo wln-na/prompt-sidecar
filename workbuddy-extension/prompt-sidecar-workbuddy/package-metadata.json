@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "package": {
+    "namespace": "workbuddy-extension",
+    "id": "prompt-sidecar-workbuddy",
+    "version": "1.0.0"
+  },
+  "handler": {
+    "kind": "workbuddy-extension",
+    "descriptor": "extension.json",
+    "schemaVersion": 1
+  },
+  "hostCompatibility": {
+    "minVersion": "5.9.0"
+  }
+}

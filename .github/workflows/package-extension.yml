@@ -1,0 +1,30 @@
+name: Package Prompt Sidecar extension
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "extension/**"
+      - "scripts/package_extension.sh"
+      - ".github/workflows/package-extension.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Validate and package extension
+        run: ./scripts/package_extension.sh
+
+      - name: Upload extension package
+        uses: actions/upload-artifact@v7
+        with:
+          name: prompt-sidecar-side-panel
+          path: dist/prompt-sidecar-side-panel.zip
+          if-no-files-found: error

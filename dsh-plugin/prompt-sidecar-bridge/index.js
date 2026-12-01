@@ -12,7 +12,7 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
-const VERSION = '1.0.0'
+const VERSION = '1.1.0'
 const MAX_BODY_BYTES = 2 * 1024 * 1024
 
 function expandHome(value) {
@@ -76,11 +76,11 @@ export function apply(ctx, config) {
         }
     }
 
-    const resolveController = () => {
+    const resolveService = (name) => {
         const attempts = [
-            () => ctx.sessionController,
-            () => ctx.get?.('sessionController', false),
-            () => ctx.reflect?.get?.('sessionController'),
+            () => ctx[name],
+            () => ctx.get?.(name, false),
+            () => ctx.reflect?.get?.(name),
         ]
         for (const attempt of attempts) {
             try {
@@ -116,6 +116,44 @@ export function apply(ctx, config) {
             return
         }
 
+        if (req.method === 'POST' && url.pathname === '/skills') {
+            if (bearerToken(req) !== token) {
+                respondJson(res, 401, { ok: false, error: 'invalid token' })
+                return
+            }
+            let sessionId
+            try {
+                const body = JSON.parse(await readBody(req))
+                sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
+            } catch {
+                respondJson(res, 400, { ok: false, error: 'invalid json body' })
+                return
+            }
+            if (!/^[A-Za-z0-9_-]{1,200}$/.test(sessionId)) {
+                respondJson(res, 400, { ok: false, error: 'invalid sessionId' })
+                return
+            }
+            const catalog = resolveService('sessionSkillCatalog')
+            if (typeof catalog?.list !== 'function') {
+                respondJson(res, 501, { ok: false, error: 'native skill catalog is unavailable' })
+                return
+            }
+            const controller = new AbortController()
+            res.once('close', () => controller.abort())
+            try {
+                const value = await catalog.list({ sessionId }, controller.signal)
+                if (!Array.isArray(value?.skills)) throw new Error('invalid skill list')
+                respondJson(res, 200, { ok: true, skills: value.skills })
+            } catch (error) {
+                if (String(error?.code || '') === 'session/not-found') {
+                    respondJson(res, 404, { ok: false, error: 'session not found' })
+                } else {
+                    respondJson(res, 503, { ok: false, error: 'skill catalog lookup failed' })
+                }
+            }
+            return
+        }
+
         if (req.method === 'POST' && url.pathname === '/prompt') {
             if (bearerToken(req) !== token) {
                 respondJson(res, 401, { ok: false, error: 'invalid token' })
@@ -142,7 +180,7 @@ export function apply(ctx, config) {
                 respondJson(res, 400, { ok: false, error: 'message is required' })
                 return
             }
-            const controller = resolveController()
+            const controller = resolveService('sessionController')
             if (!controller) {
                 respondJson(res, 503, { ok: false, error: 'sessionController service is not available yet' })
                 return

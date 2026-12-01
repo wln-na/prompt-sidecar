@@ -1,0 +1,19 @@
+{
+  "id": "prompt-sidecar-workbuddy",
+  "name": "Prompt Sidecar WorkBuddy Bridge",
+  "version": "1.0.0",
+  "description": "Native queue delivery from Prompt Sidecar into WorkBuddy conversations.",
+  "service": {
+    "entry": "./server/index.cjs",
+    "process": "fork"
+  },
+  "ui": {
+    "entry": {
+      "title": "Prompt Sidecar",
+      "icon": "./ui/icon.svg",
+      "url": "./ui/index.html",
+      "placement": "more",
+      "keepAlive": true
+    }
+  }
+}

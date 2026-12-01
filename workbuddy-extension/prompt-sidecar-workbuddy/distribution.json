@@ -1,0 +1,16 @@
+{
+  "extensionId": "prompt-sidecar-workbuddy",
+  "version": "1.0.0",
+  "kind": "platform",
+  "status": "active",
+  "resident": true,
+  "hostCompatibility": {
+    "minVersion": "5.9.0"
+  },
+  "grantedPermissions": [
+    "extensions.invoke"
+  ],
+  "processPolicy": {
+    "server": "fork"
+  }
+}

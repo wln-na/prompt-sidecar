@@ -1,0 +1,9 @@
+{
+    "name": "prompt-sidecar-inbox",
+    "version": "0.1.0",
+    "description": "Registers each Claude Code session's inbox socket so Prompt Sidecar can deliver prompts without any macOS Accessibility permission.",
+    "author": {
+        "name": "Prompt Sidecar"
+    },
+    "hooks": "./hooks/hooks.json"
+}

@@ -2,6 +2,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const sessionModelModule = require("../frontend/modules/session_model.js");
+const settingsModelModule = require("../frontend/modules/settings_model.js");
+const planModelModule = require("../frontend/modules/plan_model.js");
 
 function element() {
     const classes = new Set();
@@ -24,6 +27,9 @@ function element() {
 
 const elements = new Map();
 const sandbox = vm.createContext({
+    PromptSidecarSessionModel: sessionModelModule,
+    PromptSidecarSettingsModel: settingsModelModule,
+    PromptSidecarPlanModel: planModelModule,
     document: {
         querySelector(selector) {
             if (!elements.has(selector)) elements.set(selector, element());
@@ -73,6 +79,31 @@ const run = (code) => vm.runInContext(code, sandbox);
 
     run('renderTargetModel()');
     assert.match(elements.get("#target-model-label").textContent, /未知/);
+    run(`
+        state.source = "dsh";
+        state.sessionId = "dsh-session";
+        applySessionModel({
+            model_id: "deepseek-v4.1-flash",
+            model_source: "assistant.message.source.model",
+        });
+        renderTargetModel();
+    `);
+    assert.equal(
+        elements.get("#target-model-label").textContent,
+        "目标模型 · deepseek-v4.1-flash（最近记录）",
+    );
+    run(`
+        applySessionModel();
+        renderTargetModel();
+    `);
+    assert.equal(
+        elements.get("#target-model-label").textContent,
+        "目标模型 · 未知（桥接未提供可确认的模型名）",
+    );
+    run(`
+        state.source = "codex";
+        state.sessionId = "session-one";
+    `);
     const settingsModel = element();
     settingsModel.dataset.modelSource = "codex";
     elements.get("#settings-body").querySelector = (selector) => (
@@ -87,13 +118,24 @@ const run = (code) => vm.runInContext(code, sandbox);
     assert.match(run('modelSelectionHtml("codex", {})'), /gpt-evidence/);
     assert.doesNotMatch(run('modelSelectionHtml("dsh", {})'), /gpt-evidence/);
     assert.match(run('modelSelectionHtml("dsh", {})'), /未知/);
+    const workbuddyFields = run(`bridgeFieldsHtml("workbuddy_local", {
+        adapter: "workbuddy",
+        surface: "local",
+        bridge_url: "http://127.0.0.1:8767",
+        token_file: "~/.workbuddy/prompt-sidecar-bridge.token",
+    })`);
+    assert.match(workbuddyFields, /data-field="bridge_url"/);
+    assert.match(workbuddyFields, /data-field="token_file"/);
+    assert.doesNotMatch(workbuddyFields, /data-field="script"/);
     assert.match(run('modelSelectionHtml("codex", {})'), /跟随会话/);
     run(`
         state.effectiveModel = "current-thread";
         renderEffectiveModel();
     `);
-    assert.match(elements.get("#send-effective-model").textContent, /未知（跟随会话）/);
+    assert.equal(elements.get("#send-effective-model").textContent, "");
+    assert.equal(elements.get("#send-effective-model").classList.contains("hidden"), true);
     assert.equal(elements.get("#send-effective-model").dataset.modelId, undefined);
+    assert.match(elements.get("#target-model-label").textContent, /gpt-evidence.*最近记录/);
     run(`
         state.effectiveModel = "actual-model-id";
         renderEffectiveModel();
@@ -147,6 +189,24 @@ const run = (code) => vm.runInContext(code, sandbox);
     await run('oldContext');
     assert.match(elements.get("#target-model-label").textContent, /new-model/);
     assert.doesNotMatch(elements.get("#target-model-label").textContent, /old-model/);
+    run(`
+        loadSessions = async () => {};
+        state.source = "codex";
+        state.sessionId = "session-refresh";
+        state.busy = false;
+        state.sending = false;
+        var refreshedContextUrl = "";
+        fetchJson = async (url) => {
+            refreshedContextUrl = url;
+            return {
+                source: "codex", session_id: "session-refresh", model_id: "latest-model",
+                model_source: "thread_settings_applied", available: false,
+            };
+        };
+    `);
+    await run('refreshBoundContext()');
+    assert.match(elements.get("#target-model-label").textContent, /latest-model/);
+    assert.match(run('refreshedContextUrl'), /session_id=session-refresh/);
     run(`applySessionModel({model_id: "current-thread", model_source: "turn_context"});
         renderTargetModel();`);
     assert.match(elements.get("#target-model-label").textContent, /未知/);

@@ -5,6 +5,8 @@ on:
         branches: [main]
         paths:
             - "frontend/**"
+            - "extension/**"
+            - "scripts/package_extension.sh"
             - ".github/workflows/deploy-pages.yml"
     workflow_dispatch:
 
@@ -23,6 +25,11 @@ jobs:
         steps:
             - name: Checkout
               uses: actions/checkout@v7
+
+            - name: Package Side Panel extension
+              env:
+                  PROMPT_SIDECAR_DIST_DIR: ${{ github.workspace }}/frontend
+              run: ./scripts/package_extension.sh
 
             - name: Upload panel artifact
               uses: actions/upload-pages-artifact@v5

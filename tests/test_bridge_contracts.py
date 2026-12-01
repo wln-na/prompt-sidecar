@@ -77,9 +77,11 @@ class BridgeContractTests(unittest.TestCase):
             "message": "hello",
             "mode": "queue",
             "model_id": "",
+            "resume": True,
         }
         self.assertEqual(request["source"], "dummy")
         self.assertEqual(request["model_id"], "")
+        self.assertTrue(request["resume"])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Prompt Sidecar</title>
     <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+    <script src="./theme.js"></script>
     <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -20,11 +21,19 @@
             <div class="topbar-meta">
                 <span id="connector-status" class="pill connector checking">连接本机中...</span>
                 <span class="pill safe">主会话不新增消息</span>
-                <span id="model-label" class="pill">加载模型...</span>
+                <button id="open-polish-model" class="pill polish-model-pill" type="button" title="选择润色模型">
+                    <span id="model-label">加载模型...</span><span class="model-pill-action">选择</span>
+                </button>
+                <div class="theme-switch" role="group" aria-label="界面主题">
+                    <button type="button" data-theme-choice="system" aria-pressed="true">跟随系统</button>
+                    <button type="button" data-theme-choice="light" aria-pressed="false">浅色</button>
+                    <button type="button" data-theme-choice="dark" aria-pressed="false">深色</button>
+                </div>
+                <button id="open-onboarding" class="hidden" type="button">接入向导</button>
             </div>
         </header>
-        <main class="workspace">
-            <section class="column input-column">
+        <main id="workspace" class="workspace">
+            <section class="column workspace-session">
                 <div class="section-heading session-heading">
                     <div><span class="eyebrow">SESSION</span><h2>当前会话</h2></div>
                 </div>
@@ -32,99 +41,194 @@
                     <div class="session-identity">
                         <div class="session-avatar" aria-hidden="true">✦</div>
                         <div class="session-identity-copy">
-                            <div id="binding-summary" class="binding-summary">自动检测中...</div>
+                            <div class="session-title-row">
+                                <div id="binding-summary" class="binding-summary">自动检测中...</div>
+                                <div id="target-model-label" class="session-model" aria-live="polite">
+                                    目标模型 · 未知（正在读取）
+                                </div>
+                            </div>
                             <div id="binding-note" class="binding-note">
                                 优先使用 Sidecar 标签页所属会话，不猜测最新文件。
                             </div>
                         </div>
                         <div class="session-card-actions">
+                            <button id="follow-latest-session" class="small-button" type="button" hidden>切到最新</button>
                             <button id="open-session-modal" class="small-button" type="button">选择会话</button>
                             <button id="open-settings-modal" class="icon-button" type="button" title="桥接设置">⚙</button>
                         </div>
                     </div>
                     <div class="context-head session-context-status">
-                        <div class="context-title">
-                            <span class="context-dot"></span>
-                            <strong>上下文</strong>
-                            <span id="context-meta" class="muted">正在读取...</span>
-                        </div>
-                        <div class="context-actions">
-                            <button id="refresh-context" class="icon-button" type="button" title="刷新上下文">↻</button>
-                        </div>
+                        <details id="context-overview-details" class="context-preview-details">
+                            <summary id="context-overview-summary" class="context-preview-toggle"
+                                aria-controls="context-overview-panel" aria-describedby="context-meta"
+                                aria-expanded="false" title="查看当前工作现场上下文">
+                                <span class="context-preview-icon-button" aria-hidden="true">
+                                    <span class="session-project-chevron"></span>
+                                </span>
+                                <span class="context-dot" aria-hidden="true"></span>
+                                <strong>上下文</strong>
+                                <span id="context-meta" class="muted">选择会话后显示项目、资料、记忆、技能与运行状态</span>
+                            </summary>
+                            <section id="context-overview-panel" class="context-overview-panel" aria-label="当前上下文详情">
+                                <div class="context-overview-head">
+                                    <div>
+                                        <span class="eyebrow">CONTEXT</span>
+                                        <h3>当前工作现场</h3>
+                                    </div>
+                                    <button id="close-context-overview" class="icon-button" type="button"
+                                        aria-label="关闭上下文详情" title="关闭上下文详情">✕</button>
+                                </div>
+                                <p id="context-overview-status" class="context-overview-status" aria-live="polite"></p>
+                                <div class="context-overview-tabs" role="tablist" aria-label="上下文详情分类">
+                                    <button id="context-tab-evidence" class="context-overview-tab active"
+                                        type="button" role="tab" aria-selected="true"
+                                        aria-controls="context-panel-evidence" tabindex="0">参考证据</button>
+                                    <button id="context-tab-runtime" class="context-overview-tab"
+                                        type="button" role="tab" aria-selected="false"
+                                        aria-controls="context-panel-runtime" tabindex="-1">运行能力</button>
+                                    <button id="context-tab-rules" class="context-overview-tab"
+                                        type="button" role="tab" aria-selected="false"
+                                        aria-controls="context-panel-rules" tabindex="-1">固定规则</button>
+                                </div>
+                                <section id="context-panel-evidence" class="context-overview-tabpanel"
+                                    role="tabpanel" aria-labelledby="context-tab-evidence" tabindex="0">
+                                    <div class="context-overview-section">
+                                        <h4>近期对话</h4>
+                                        <div id="context-overview-dialogue" class="context-overview-copy muted"></div>
+                                    </div>
+                                    <div class="context-overview-section">
+                                        <h4>项目资料与目标文件</h4>
+                                        <div id="context-overview-project" class="context-overview-list"></div>
+                                    </div>
+                                    <div class="context-overview-section">
+                                        <h4>记忆</h4>
+                                        <div id="context-overview-memory" class="context-overview-list"></div>
+                                    </div>
+                                    <div class="context-overview-section">
+                                        <h4>实际可选技能</h4>
+                                        <div id="context-overview-skills" class="context-overview-list"></div>
+                                        <button id="open-context-project-config" class="small-button ghost" type="button">
+                                            在项目配置中查看完整名单
+                                        </button>
+                                    </div>
+                                    <div class="context-overview-section">
+                                        <h4>验证与工具证据</h4>
+                                        <div id="context-overview-validation" class="context-overview-list"></div>
+                                    </div>
+                                    <details class="context-preview-raw">
+                                        <summary>查看上下文原文</summary>
+                                        <pre id="context-preview">正在读取当前会话...</pre>
+                                    </details>
+                                </section>
+                                <section id="context-panel-runtime" class="context-overview-tabpanel"
+                                    role="tabpanel" aria-labelledby="context-tab-runtime" tabindex="0" hidden>
+                                    <div id="context-overview-runtime" class="context-overview-list"></div>
+                                    <div class="context-overview-section">
+                                        <h4>项目发现依据</h4>
+                                        <div id="context-overview-basis" class="context-overview-list"></div>
+                                    </div>
+                                </section>
+                                <section id="context-panel-rules" class="context-overview-tabpanel"
+                                    role="tabpanel" aria-labelledby="context-tab-rules" tabindex="0" hidden>
+                                    <div id="context-overview-rules" class="context-overview-list"></div>
+                                    <button id="open-context-prompt-config" class="small-button ghost" type="button">
+                                        打开提示词配置
+                                    </button>
+                                </section>
+                            </section>
+                        </details>
+                        <button id="refresh-context" class="icon-button context-refresh" type="button"
+                            title="刷新上下文" aria-label="刷新上下文">↻</button>
+                        <label class="toggle-row context-toggle">
+                            <input id="use-context" type="checkbox" checked>
+                            <span>润色时参考当前会话上下文</span>
+                        </label>
                     </div>
-                    <details>
-                        <summary>查看自动载入的上下文</summary>
-                        <pre id="context-preview">正在读取当前会话...</pre>
-                    </details>
-                    <div id="target-model-label" class="session-model" aria-live="polite">
-                        目标模型 · 未知（正在读取）
-                    </div>
-                    <label class="toggle-row">
-                        <input id="use-context" type="checkbox" checked>
-                        <span>润色时参考当前会话上下文</span>
+                    <button id="next-step-analyze" class="small-button session-next-step" type="button"
+                        aria-controls="next-step-panel" hidden disabled>分析下一步</button>
+                    <label id="next-step-direction-row" class="toggle-row" hidden>
+                        <input id="next-step-use-direction" type="checkbox">
+                        <span>结合我的补充方向（左侧原文）</span>
                     </label>
                 </div>
-
+            </section>
+            <section id="draft-column" class="column input-column">
                 <div class="section-heading draft-heading">
                     <div><span class="eyebrow">DRAFT</span><h2>撰写草稿</h2></div>
-                    <button id="sample-button" class="text-button" type="button">填入示例</button>
-                </div>
-                <label class="field-label draft-label" for="draft">想发送给当前会话的提示词</label>
-                <textarea id="draft" class="editor draft-editor" spellcheck="false"
-                    placeholder="在这里输入你的提示词草稿..."></textarea>
-                <div class="editor-footer">
-                    <span id="draft-count">0 字</span>
-                    <span class="shortcut">Enter 换行 · ⌘ / Ctrl + Enter 润色</span>
-                </div>
-
-                <details class="advanced-options">
-                    <summary><span>高级选项</span><button id="open-prompt-settings" class="small-button ghost" type="button">配置提示词</button></summary>
-                    <div class="advanced-options-body">
-                        <div class="mode-row">
-                            <span class="field-label compact">模式</span>
-                            <div id="mode-group" class="mode-group" role="group" aria-label="润色模式">
-                                <button class="mode active" data-mode="quick" type="button">快速</button>
-                                <button class="mode" data-mode="structured" type="button">结构化</button>
-                                <button class="mode" data-mode="agent" type="button">Agent</button>
-                                <button class="mode" data-mode="system" type="button">系统提示词</button>
-                            </div>
+                    <div class="heading-actions">
+                        <div class="draft-actions" role="group" aria-label="草稿编辑">
+                            <button id="draft-undo" class="small-button" type="button"
+                                title="撤销（⌘ / Ctrl + Z）" aria-controls="draft" disabled>撤销</button>
+                            <button id="draft-redo" class="small-button" type="button"
+                                title="重做（⌘ / Ctrl + Shift + Z）" aria-controls="draft" disabled>重做</button>
+                            <button id="sample-button" class="small-button" type="button">填入示例</button>
                         </div>
-                        <div class="output-rules">
-                            <div class="output-rules-title">
-                                <span class="field-label compact">输出规则</span>
-                                <span class="rule-hint">会写入润色后的提示词</span>
-                            </div>
-                            <div class="rule-grid">
-                                <label class="rule-field">
-                                    <span>风格</span>
-                                    <select id="output-style">
-                                        <option value="concise" selected>精简</option>
-                                        <option value="standard">标准</option>
-                                        <option value="detailed">详细</option>
-                                    </select>
-                                </label>
-                                <label class="rule-field rule-structure">
-                                    <span>结构</span>
-                                    <input id="output-structure" type="text"
-                                        value="结论,变更,验证,限制,下一步">
-                                </label>
-                            </div>
-                        </div>
+                        <button id="draft-collapse" class="column-collapse-button" type="button"
+                            aria-controls="draft-panel" aria-expanded="true" title="收起撰写草稿">‹</button>
                     </div>
-                </details>
+                </div>
+                <div id="draft-rail" class="column-rail" hidden>
+                    <button id="draft-expand" class="column-rail-button" type="button"
+                        aria-controls="draft-panel" aria-expanded="false" title="展开撰写草稿">›</button>
+                    <span class="column-rail-label">撰写草稿</span>
+                    <span id="draft-rail-count" class="column-rail-count">0 字</span>
+                </div>
+                <div id="draft-panel" class="draft-body">
+                    <label class="field-label draft-label" for="draft">想发送给当前会话的提示词</label>
+                    <textarea id="draft" class="editor draft-editor" spellcheck="false"
+                        placeholder="在这里输入你的提示词草稿..."></textarea>
+                    <div class="editor-footer">
+                        <span id="draft-count">0 字</span>
+                        <span class="shortcut">Enter 换行 · ⌘ / Ctrl + Enter 润色</span>
+                    </div>
 
-                <button id="polish-button" class="primary-button" type="button">
-                    <span class="button-label">润色草稿</span><span class="button-arrow">→</span>
-                </button>
-                <button id="continue-button" class="secondary-button continue-button" type="button">
-                    <span class="button-label">继续已有任务（可选）</span><span class="button-arrow">→</span>
-                </button>
-                <div id="bridge-status" class="bridge-status connection-status empty" aria-live="polite">
-                    绑定会话后显示连接状态与能力
+                    <details class="advanced-options">
+                        <summary><span>高级选项</span><button id="open-prompt-settings" class="small-button ghost" type="button">配置提示词</button></summary>
+                        <div class="advanced-options-body">
+                            <div class="mode-row">
+                                <span class="field-label compact">模式</span>
+                                <div id="mode-group" class="mode-group" role="group" aria-label="润色模式">
+                                    <button class="mode active" data-mode="quick" type="button">快速</button>
+                                    <button class="mode" data-mode="structured" type="button">结构化</button>
+                                    <button class="mode" data-mode="agent" type="button">Agent</button>
+                                    <button class="mode" data-mode="review" type="button">独立评审</button>
+                                    <button class="mode" data-mode="system" type="button">系统提示词</button>
+                                </div>
+                            </div>
+                            <div class="output-rules">
+                                <div class="output-rules-title">
+                                    <span class="field-label compact">输出规则</span>
+                                    <span class="rule-hint">会写入润色后的提示词</span>
+                                </div>
+                                <div class="rule-grid">
+                                    <label class="rule-field">
+                                        <span>风格</span>
+                                        <select id="output-style">
+                                            <option value="concise" selected>精简</option>
+                                            <option value="standard">标准</option>
+                                            <option value="detailed">详细</option>
+                                        </select>
+                                    </label>
+                                    <label class="rule-field rule-structure">
+                                        <span>结构</span>
+                                        <input id="output-structure" type="text"
+                                            value="结论,变更,验证,限制,下一步">
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+
+                    <button id="polish-button" class="primary-button" type="button">
+                        <span class="button-label">润色草稿</span><span class="button-arrow">→</span>
+                    </button>
+                    <div id="bridge-status" class="bridge-status connection-status empty" aria-live="polite">
+                        绑定会话后显示连接状态与能力
+                    </div>
                 </div>
             </section>
-            <section class="column">
-                <div class="section-heading">
+            <section id="output-column" class="column output-column">
+                <div class="section-heading output-heading">
                     <div><span class="eyebrow">OUTPUT</span><h2>可发送版本</h2></div>
                     <div class="result-heading-actions">
                         <div class="result-panel-switch" role="tablist" aria-label="结果面板">
@@ -140,53 +244,279 @@
                         <span id="status-badge" class="status-badge">等待润色</span>
                     </div>
                 </div>
-                <div id="analysis-panel" class="result-panel" role="tabpanel" aria-labelledby="analysis-panel-tab">
-                    <div id="continuation-panel" class="continuation-panel hidden" aria-live="polite"></div>
-                    <div class="result-shell">
-                        <div id="empty-state" class="empty-state">
-                            <div class="prompt-flow-illustration" role="img"
-                                aria-label="原始草稿经过上下文理解和提示词润色后，生成可发送结果">
-                                <img src="./prompt-flow.svg" alt="" width="440" height="184">
+                <div class="output-body">
+                    <div id="analysis-panel" class="result-panel" role="tabpanel" aria-labelledby="analysis-panel-tab">
+                        <div id="result-shell" class="result-shell">
+                            <div id="empty-state" class="empty-state">
+                                <div class="prompt-flow-illustration" role="img"
+                                    aria-label="原始草稿经过上下文理解和提示词润色后，生成可发送结果">
+                                    <img src="./prompt-flow.svg" alt="" width="440" height="184">
+                                </div>
+                                <h3>把草稿变成可发送的提示词</h3>
+                                <p>输入左侧草稿，Sidecar 会结合当前会话上下文进行理解和润色。</p>
                             </div>
-                            <h3>把草稿变成可发送的提示词</h3>
-                            <p>输入左侧草稿，Sidecar 会结合当前会话上下文进行理解和润色。</p>
+                            <textarea id="result" class="editor result-editor"
+                                placeholder="润色结果会出现在这里"></textarea>
+                            <div id="loading-overlay" class="loading-overlay hidden">
+                                <div class="spinner"></div><span>模型正在整理提示词...</span>
+                            </div>
                         </div>
-                        <textarea id="result" class="editor result-editor"
-                            placeholder="润色结果会出现在这里"></textarea>
-                        <div id="loading-overlay" class="loading-overlay hidden">
-                            <div class="spinner"></div><span>模型正在整理提示词...</span>
+                        <label id="auto-copy-row" class="toggle-row">
+                            <input id="auto-copy" type="checkbox">
+                            <span>润色完成后自动复制到剪贴板</span>
+                        </label>
+                        <div id="send-mode-row" class="send-mode-row">
+                            <span class="field-label compact">发送方式</span>
+                            <div id="send-mode-group" class="send-mode-group" role="group"
+                                aria-label="发送方式" hidden></div>
+                            <span id="send-mode-hint" class="send-mode-hint">绑定会话后读取发送能力</span>
                         </div>
+                        <div class="result-actions">
+                            <button id="send-button" class="send-button" type="button" disabled>发送到原会话</button>
+                            <button id="next-step-answer" class="send-button" type="button" hidden disabled>
+                                用回答重新分析
+                            </button>
+                            <button id="copy-button" class="secondary-button" type="button" disabled>复制结果</button>
+                            <button id="restore-button" class="secondary-button" type="button" disabled>恢复原文</button>
+                            <button id="repolish-button" class="ghost-button" type="button" disabled>重新润色</button>
+                        </div>
+                        <div id="send-feedback" class="send-feedback hidden" role="status"
+                            aria-live="polite" aria-atomic="true"></div>
+                        <div id="send-effective-model" class="send-effective-model hidden" aria-live="polite"></div>
+                        <div class="tips"><div class="tip-index">01</div><p>发送方式和发送按钮由当前桥接的 capabilities 决定；排队与插入只是已声明的模式名称。</p></div>
+                        <div class="tips"><div class="tip-index">02</div><p>会话列表统一展示所有已启用桥接；⚙ 可编辑通用桥接配置并查看健康状态与能力徽标。</p></div>
                     </div>
-                    <label class="toggle-row">
-                        <input id="auto-copy" type="checkbox">
-                        <span>润色完成后自动复制到剪贴板</span>
-                    </label>
-                    <div id="send-mode-row" class="send-mode-row">
-                        <span class="field-label compact">发送方式</span>
-                        <div id="send-mode-group" class="send-mode-group" role="group"
-                            aria-label="发送方式" hidden></div>
-                        <span id="send-mode-hint" class="send-mode-hint">绑定会话后读取发送能力</span>
+                    <div id="decision-panel" class="result-panel hidden" role="tabpanel"
+                        aria-labelledby="decision-panel-tab" aria-live="polite">
+                        <div id="decision-empty" class="decision-empty">
+                            <h3>当前没有需要你决定的事项</h3>
+                            <p>当分析发现阻塞、信息不足或冲突时，需要你决定的内容会显示在这里。</p>
+                        </div>
+                        <div id="decision-content" class="decision-content hidden"></div>
                     </div>
-                    <div class="result-actions">
-                        <button id="send-button" class="send-button" type="button" disabled>发送到当前会话</button>
-                        <button id="copy-button" class="secondary-button" type="button" disabled>复制结果</button>
-                        <button id="restore-button" class="secondary-button" type="button" disabled>恢复原文</button>
-                        <button id="repolish-button" class="ghost-button" type="button" disabled>重新润色</button>
-                    </div>
-                    <div id="send-effective-model" class="send-effective-model hidden" aria-live="polite"></div>
-                    <div class="tips"><div class="tip-index">01</div><p>发送方式和发送按钮由当前桥接的 capabilities 决定；排队与插入只是已声明的模式名称。</p></div>
-                    <div class="tips"><div class="tip-index">02</div><p>会话列表统一展示所有已启用桥接；⚙ 可编辑通用桥接配置并查看健康状态与能力徽标。</p></div>
+                    <details id="project-evidence" class="project-space project-preview hidden">
+                        <summary>本次润色的规则与资料 <span id="project-evidence-count" class="muted"></span></summary>
+                        <div id="project-evidence-body"></div>
+                    </details>
                 </div>
-                <div id="decision-panel" class="result-panel hidden" role="tabpanel"
-                    aria-labelledby="decision-panel-tab" aria-live="polite">
-                    <div id="decision-empty" class="decision-empty">
-                        <h3>当前没有需要你决定的事项</h3>
-                        <p>当分析发现阻塞、信息不足或冲突时，需要你决定的内容会显示在这里。</p>
+            </section>
+            <section id="next-step-column" class="column plan-column">
+                <div class="section-heading plan-heading">
+                    <div><span class="eyebrow">NEXT STEP</span><h2>目标与待办</h2></div>
+                    <button id="plan-collapse" class="column-collapse-button" type="button"
+                        aria-controls="next-step-column-body" aria-expanded="true"
+                        title="收起目标与待办">›</button>
+                </div>
+                <div id="plan-rail" class="column-rail" hidden>
+                    <button id="plan-expand" class="column-rail-button" type="button"
+                        aria-controls="next-step-column-body" aria-expanded="false"
+                        title="展开目标与待办">‹</button>
+                    <span class="column-rail-label">目标与待办</span>
+                    <span id="plan-rail-count" class="column-rail-count">0 项</span>
+                </div>
+                <div id="next-step-column-body" class="plan-body">
+                    <p id="next-step-column-empty" class="column-empty">
+                        分析下一步后，这里会显示当前目标、推荐事项和完整待办。
+                    </p>
+                    <div id="continuation-panel" class="continuation-panel hidden" aria-live="polite"></div>
+                    <div id="next-step-panel" class="next-step-panel" hidden>
+                        <p id="next-step-status" role="status"></p>
+                        <p id="next-step-selected" hidden></p>
+                        <button id="next-step-check-result" class="small-button" type="button" hidden>
+                            核对结果并分析
+                        </button>
+                        <ul id="next-step-questions" hidden></ul>
+                        <details id="next-step-details" hidden>
+                            <summary>查看分析依据</summary>
+                            <dl id="next-step-basis"></dl>
+                        </details>
                     </div>
-                    <div id="decision-content" class="decision-content hidden"></div>
+                    <section id="next-step-plan" class="next-step-panel" hidden
+                        aria-labelledby="next-step-plan-heading">
+                        <div class="next-step-plan-heading">
+                            <h3 id="next-step-plan-heading">目标与待办</h3>
+                            <button id="next-step-plan-refresh" class="small-button" type="button">
+                                刷新清单
+                            </button>
+                        </div>
+                        <p id="next-step-plan-status" role="status"></p>
+                        <div id="next-step-plan-content"></div>
+                        <form id="next-step-plan-form" hidden>
+                            <label id="next-step-plan-form-label" for="next-step-plan-note"></label>
+                            <textarea id="next-step-plan-note" rows="3" required></textarea>
+                            <div id="next-step-plan-commit-row" hidden>
+                                <label for="next-step-plan-commit">Commit（可选）</label>
+                                <input id="next-step-plan-commit" type="text" maxlength="8000"
+                                    placeholder="提交哈希、提交说明或链接">
+                            </div>
+                            <p id="next-step-plan-form-error" role="alert"></p>
+                            <div class="next-step-plan-actions">
+                                <button id="next-step-plan-submit" class="small-button" type="submit">
+                                    保存
+                                </button>
+                                <button id="next-step-plan-dismiss" class="small-button" type="button">
+                                    返回清单
+                                </button>
+                            </div>
+                        </form>
+                    </section>
+                    <section id="orchestrator-panel" class="next-step-panel orchestrator-panel" hidden
+                        aria-labelledby="orchestrator-heading">
+                        <div class="orchestrator-heading">
+                            <div>
+                                <span class="eyebrow">ORCHESTRATOR</span>
+                                <h3 id="orchestrator-heading">自动调度</h3>
+                            </div>
+                            <span id="orchestrator-status" class="orchestrator-status">未启动</span>
+                        </div>
+                        <label class="toggle-row orchestrator-auto-accept"
+                            for="orchestrator-auto-accept-l1">
+                            <input id="orchestrator-auto-accept-l1" type="checkbox">
+                            <span>L1 自动验收</span>
+                            <small>开启后验证通过即完成；关闭时等待人工验收。</small>
+                        </label>
+                        <p id="orchestrator-message" class="orchestrator-message" role="status"></p>
+                        <div id="orchestrator-command-review" hidden>
+                            <p class="orchestrator-message">启动前请检查验证命令。
+                                它们将在本机 worktree 中执行，请只授权你信任的命令。</p>
+                            <pre id="orchestrator-commands" class="orchestrator-commands"></pre>
+                            <label class="toggle-row" for="orchestrator-authorize-commands">
+                                <input id="orchestrator-authorize-commands" type="checkbox">
+                                <span>授权执行以上验证命令</span>
+                            </label>
+                        </div>
+                        <div id="orchestrator-summary" class="orchestrator-summary"></div>
+                        <div class="next-step-plan-actions">
+                            <button id="orchestrator-start" class="small-button" type="button">启动</button>
+                            <button id="orchestrator-pause" class="small-button" type="button" hidden>暂停</button>
+                            <button id="orchestrator-resume" class="small-button" type="button" hidden>恢复</button>
+                            <button id="orchestrator-recover" class="small-button" type="button" hidden>
+                                恢复异常运行
+                            </button>
+                            <button id="orchestrator-refresh" class="small-button" type="button">刷新状态</button>
+                        </div>
+                    </section>
+                    <section id="skill-recommendations" class="next-step-panel skill-recommendations"
+                        aria-labelledby="skill-recommendations-heading" hidden>
+                        <h3 id="skill-recommendations-heading">技能推荐</h3>
+                        <p id="skill-recommendations-status" role="status" hidden></p>
+                        <ul id="skill-recommendations-list"></ul>
+                    </section>
                 </div>
             </section>
         </main>
+    </div>
+    <div id="polish-model-modal" class="modal-overlay hidden">
+        <div class="modal polish-model-modal" role="dialog" aria-modal="true" aria-label="选择润色模型">
+            <div class="modal-head">
+                <div>
+                    <span class="eyebrow">POLISH MODEL</span>
+                    <h2>选择润色模型</h2>
+                    <p class="modal-subtitle">润色草稿和分析下一步共用此模型，首次生成成功后确认可用。</p>
+                </div>
+                <button id="close-polish-model" class="icon-button" type="button" title="关闭">✕</button>
+            </div>
+            <div class="polish-model-mode-tabs" role="tablist" aria-label="模型来源">
+                <button id="polish-model-follow" class="polish-model-mode active" type="button" role="tab" aria-selected="true">跟随 Codex</button>
+                <button id="polish-model-manual" class="polish-model-mode" type="button" role="tab" aria-selected="false">选择其他模型</button>
+            </div>
+            <section id="polish-model-follow-panel" class="polish-model-panel">
+                <div class="polish-model-follow-card">
+                    <span>Codex 当前生效模型</span>
+                    <strong id="polish-follow-model">正在读取...</strong>
+                    <small id="polish-follow-provider"></small>
+                </div>
+                <p class="onboarding-note">随着 Codex 全局配置变化自动使用新的 Provider 和模型。</p>
+            </section>
+            <section id="polish-model-explicit-panel" class="polish-model-panel hidden">
+                <div class="polish-model-fields">
+                    <label>Provider<select id="polish-provider-select" class="bridge-selector"></select></label>
+                    <label>搜索模型<input id="polish-model-search" type="search" placeholder="按模型 ID 或名称过滤"></label>
+                </div>
+                <div id="polish-model-list" class="polish-model-list">
+                    <p class="session-empty muted">打开后自动读取当前 Provider 的模型目录。</p>
+                </div>
+                <label class="polish-model-manual-field" for="polish-model-id">
+                    手动输入模型 ID
+                    <input id="polish-model-id" type="text" placeholder="provider/model-name">
+                </label>
+            </section>
+            <div id="polish-model-status" class="polish-model-status" role="status">正在读取 Codex 模型配置...</div>
+            <div class="modal-foot polish-model-footer">
+                <p class="polish-model-action-note">选择不会发起模型调用</p>
+                <div class="modal-actions">
+                    <button id="polish-model-cancel" class="small-button ghost" type="button">取消</button>
+                    <button id="polish-model-apply" class="small-button" type="button">选择模型</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div id="onboarding-modal" class="modal-overlay hidden">
+        <div class="modal onboarding-modal" role="dialog" aria-modal="true" aria-label="Prompt Sidecar 接入向导">
+            <div class="modal-head">
+                <div>
+                    <span class="eyebrow">GET STARTED</span>
+                    <h2>接入 Prompt Sidecar</h2>
+                    <p class="modal-subtitle">连接本机服务，发现可读取的 Agent，再选择当前任务。</p>
+                </div>
+                <button id="close-onboarding" class="icon-button" type="button" title="稍后设置">✕</button>
+            </div>
+            <div class="onboarding-progress" aria-hidden="true">
+                <span><b>01</b> 本机服务</span><span><b>02</b> Agent 与会话</span><span><b>03</b> 手动接入</span>
+            </div>
+            <section class="onboarding-section" aria-labelledby="install-step-title">
+                <div class="onboarding-section-head">
+                    <div><span class="eyebrow">LOCAL</span><h3 id="install-step-title">Prompt Sidecar Local</h3></div>
+                    <span id="install-status" class="onboarding-status checking">检测中</span>
+                </div>
+                <p id="install-message" class="onboarding-message">正在检查 127.0.0.1:9876。</p>
+                <div class="onboarding-actions">
+                    <a id="installer-download" class="small-button link-button" href="https://raw.githubusercontent.com/wln-na/prompt-sidecar/main/scripts/install-local.sh" download>下载 macOS 安装器</a>
+                    <a id="sidepanel-download" class="small-button link-button" href="https://app.promptsidecar.com/prompt-sidecar-side-panel.zip" download>下载 Side Panel 扩展</a>
+                    <button id="copy-installer-command" class="small-button ghost" type="button">复制安装命令</button>
+                    <button id="retry-connector" class="small-button ghost" type="button">我已安装，重新检测</button>
+                </div>
+                <pre id="installer-command" class="onboarding-command"></pre>
+                <p class="onboarding-note">浏览器不能直接安装本机程序。安装器启动 loopback 服务，历史会话仍留在本机。</p>
+            </section>
+            <section class="onboarding-section" aria-labelledby="discovery-step-title">
+                <div class="onboarding-section-head">
+                    <div><span class="eyebrow">DISCOVERY</span><h3 id="discovery-step-title">发现 Agent 和会话</h3></div>
+                    <button id="refresh-discovery" class="small-button ghost" type="button">重新扫描</button>
+                </div>
+                <div id="agent-discovery-list" class="agent-discovery-list">
+                    <p class="session-empty muted">本机服务连接后自动扫描。</p>
+                </div>
+            </section>
+            <details id="manual-path-step" class="onboarding-details">
+                <summary>手动添加会话目录</summary>
+                <div class="manual-path-form">
+                    <label>Agent<select id="manual-source" class="bridge-selector"></select></label>
+                    <label>会话主目录<input id="manual-home" type="text" placeholder="~/.agent"></label>
+                    <button id="manual-path-save" class="small-button" type="button">保存并重新扫描</button>
+                </div>
+                <p class="onboarding-note">只接受本机路径。保存后会重新读取该 Bridge 的健康状态和会话列表。</p>
+            </details>
+            <details id="fallback-step" class="onboarding-details">
+                <summary>仍然无法接入？让 Agent 导出当前任务</summary>
+                <div class="fallback-panel">
+                    <div class="fallback-heading">
+                        <p>把下面的提示发给当前 Agent，再把它生成的任务交接单粘贴回来。</p>
+                        <button id="copy-export-request" class="small-button ghost" type="button">复制导出提示</button>
+                    </div>
+                    <pre id="export-request">请读取当前会话，导出一份可交接的任务说明。只根据会话中的证据填写：任务目标、已完成内容、未完成事项、阻塞、关键文件或路径、验证结果、完成条件。不要修改代码，不要发送消息，不要猜测缺失信息。输出纯文本或 Markdown。</pre>
+                    <textarea id="fallback-context" rows="7" placeholder="把 Agent 导出的任务交接单粘贴到这里"></textarea>
+                    <button id="use-fallback-context" class="small-button" type="button">使用这份交接单</button>
+                </div>
+            </details>
+            <div class="modal-foot">
+                <span id="onboarding-summary" class="muted">正在检查接入状态...</span>
+                <div class="modal-actions">
+                    <button id="onboarding-later" class="small-button ghost" type="button">稍后设置</button>
+                    <button id="open-session-from-onboarding" class="small-button" type="button">选择会话</button>
+                </div>
+            </div>
+        </div>
     </div>
     <div id="prompt-settings-modal" class="modal-overlay hidden">
         <div class="modal prompt-settings-modal" role="dialog" aria-modal="true" aria-label="配置提示词">
@@ -198,6 +528,21 @@
                 </div>
                 <button id="close-prompt-settings" class="icon-button" type="button" title="关闭">✕</button>
             </div>
+            <div class="prompt-config-toolbar">
+                <label class="prompt-user-field" for="prompt-config-user">
+                    <span>配置用户</span>
+                    <input id="prompt-config-user" type="text" maxlength="64"
+                        autocomplete="username" placeholder="local">
+                </label>
+                <button id="prompt-config-switch-user" class="small-button ghost" type="button">切换用户</button>
+                <span class="prompt-config-toolbar-spacer"></span>
+                <button id="prompt-config-export" class="small-button ghost" type="button">导出 JSON</button>
+                <label class="small-button ghost prompt-import-button" for="prompt-config-import">
+                    导入 JSON
+                </label>
+                <input id="prompt-config-import" class="hidden" type="file"
+                    accept="application/json,.json">
+            </div>
             <div class="prompt-settings-grid">
                 <label class="settings-picker-label" for="prompt-config-kind">编辑项</label>
                 <select id="prompt-config-kind" class="bridge-selector">
@@ -206,6 +551,8 @@
                 </select>
                 <label class="settings-picker-label" for="prompt-config-item">具体模板</label>
                 <select id="prompt-config-item" class="bridge-selector"></select>
+                <span class="settings-picker-label">模板来源</span>
+                <span id="prompt-config-origin" class="prompt-config-origin"></span>
             </div>
             <div class="prompt-template-field">
                 <div class="prompt-field-heading">
@@ -234,9 +581,26 @@
             <div class="modal-foot">
                 <span id="prompt-config-status" class="muted"></span>
                 <div class="modal-actions">
+                    <button id="prompt-config-retry" class="small-button ghost hidden" type="button">重新读取</button>
                     <button id="prompt-settings-cancel" class="small-button ghost" type="button">取消</button>
                     <button id="prompt-settings-save" class="small-button" type="button">保存</button>
                 </div>
+            </div>
+        </div>
+    </div>
+    <div id="prompt-discard-modal" class="modal-overlay hidden">
+        <div class="modal confirm-modal" role="dialog" aria-modal="true" aria-label="未保存的提示词修改">
+            <div class="modal-head">
+                <div>
+                    <span class="eyebrow">UNSAVED CHANGES</span>
+                    <h2>有未保存的修改</h2>
+                </div>
+            </div>
+            <p class="confirm-text">继续操作会丢弃这些修改。已生成的结果不受影响。</p>
+            <div class="modal-actions">
+                <button id="prompt-discard-cancel" class="small-button ghost" type="button">继续编辑</button>
+                <button id="prompt-discard-apply" class="small-button ghost" type="button">放弃修改并继续</button>
+                <button id="prompt-discard-save" class="small-button" type="button">保存并继续</button>
             </div>
         </div>
     </div>
@@ -262,7 +626,7 @@
                 <div>
                     <span class="eyebrow">SESSIONS</span>
                     <h2>选择会话</h2>
-                    <p class="modal-subtitle">按 Agent 平台快速定位目标会话</p>
+                    <p class="modal-subtitle">选择平台，按项目查找会话</p>
                 </div>
                 <div class="modal-head-actions">
                     <button id="refresh-sessions" class="small-button ghost" type="button" title="刷新会话列表">刷新列表</button>
@@ -273,6 +637,70 @@
             <div class="session-picker-body">
                 <nav id="session-platforms" class="session-platforms" aria-label="Agent 平台"></nav>
                 <div id="session-list" class="session-list"></div>
+                <section id="session-new-project" class="session-project-config hidden"
+                    aria-label="新建会话">
+                    <div class="session-project-config-head">
+                        <div>
+                            <h3 id="session-new-project-title">新建 Codex 会话</h3>
+                            <p id="session-new-project-path" class="session-project-config-path"></p>
+                        </div>
+                        <button id="close-session-new-project" class="small-button ghost"
+                            type="button">返回会话列表</button>
+                    </div>
+                    <div id="new-session-controls" class="new-session-controls" hidden>
+                        <label for="new-session-model">新会话模型</label>
+                        <select id="new-session-model" class="model-select"
+                            aria-label="新会话模型"></select>
+                        <button id="new-session-button" class="small-button" type="button"
+                            disabled>新建会话</button>
+                    </div>
+                </section>
+                <section id="session-project-config" class="session-project-config hidden" aria-label="项目配置">
+                    <div class="session-project-config-head">
+                        <div>
+                            <span class="eyebrow">PROJECT SPACE</span>
+                            <h3 id="session-project-config-title">项目配置</h3>
+                            <p id="session-project-config-path" class="session-project-config-path">尚未选择项目</p>
+                        </div>
+                        <button id="close-session-project-config" class="small-button ghost" type="button">
+                            返回会话
+                        </button>
+                    </div>
+                    <div class="project-fields">
+                        <div class="session-project-summary">
+                            <strong>当前关联</strong>
+                            <span id="project-summary" class="muted" aria-live="polite">· 尚未关联</span>
+                        </div>
+                        <label for="project-root">关联项目目录</label>
+                        <input id="project-root" type="text" spellcheck="false" autocomplete="off"
+                            placeholder="留空时使用目标会话建议" aria-describedby="project-suggestion">
+                        <div id="project-suggestion" class="muted" aria-live="polite"></div>
+                        <button id="project-use-suggestion" class="small-button" type="button">
+                            使用会话建议
+                        </button>
+                        <label for="project-target-files">目标文件 <span class="muted">每行一个，相对目标 worktree</span></label>
+                        <textarea id="project-target-files" rows="2" spellcheck="false" placeholder="src/example.py"></textarea>
+                        <label for="project-references">参考资料 <span class="muted">每行一个，相对关联项目</span></label>
+                        <textarea id="project-references" rows="2" spellcheck="false" placeholder="docs/acceptance.md"></textarea>
+                        <label for="project-rules">手动指定规则 <span class="muted">每行一个，相对目标 worktree 或手选项目</span></label>
+                        <textarea id="project-rules" rows="2" spellcheck="false" placeholder="docs/project-rules.md"></textarea>
+                        <p class="muted">适用的规则和指定的资料会随请求发给润色模型。结果里可以核对原文和出处。</p>
+                        <section class="project-skill-panel" aria-label="项目技能">
+                            <div class="project-skill-head">
+                                <div>
+                                    <strong>技能名单</strong>
+                                    <span id="project-skill-summary" class="muted">等待读取</span>
+                                </div>
+                                <button id="refresh-project-skills" class="small-button ghost" type="button">刷新</button>
+                            </div>
+                            <label for="project-skill-source">当前会话平台</label>
+                            <select id="project-skill-source" aria-label="技能名单所属平台"></select>
+                            <p id="project-skill-status" class="project-skill-status muted" aria-live="polite"></p>
+                            <div id="project-skill-list" class="project-skill-list"></div>
+                            <p class="muted">项目技能优先；平台通用技能折叠；来源未知的技能单独列出。</p>
+                        </section>
+                    </div>
+                </section>
             </div>
             <div class="modal-foot">
                 <span id="session-count" class="muted"></span>
@@ -280,6 +708,9 @@
         </div>
     </div>
     <div id="toast" class="toast" role="status"></div>
-    <script src="./app.js"></script>
+        <script src="./modules/session_model.js"></script>
+        <script src="./modules/settings_model.js"></script>
+        <script src="./modules/plan_model.js"></script>
+        <script src="./app.js"></script>
 </body>
 </html>

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import http.client
+import json
+import os
 import sys
 import tempfile
 import threading
@@ -44,14 +46,16 @@ class HttpAccessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             for name in ("config/sidecar.config.json", ".env", ".git/config", "backend/server.py",
-                         "docs/private.html", "public/private.json", "public/.hidden.js"):
+                         "docs/private.html", "public/private.json", "public/.hidden.js",
+                         ".local/tmp/run-fixture/private.json"):
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("private fixture", encoding="utf-8")
             with patch.object(server, "APP_ROOT", root):
                 for name in ("config/sidecar.config.json", ".env", ".git/config",
                              "backend/server.py",
-                             "docs/private.html", "public/private.json", "public/.hidden.js"):
+                             "docs/private.html", "public/private.json", "public/.hidden.js",
+                             ".local/tmp/run-fixture/private.json"):
                     with self.subTest(name=name):
                         status, body = self.get("/" + name)
                         self.assertEqual(status, 404)
@@ -88,6 +92,38 @@ class HttpAccessTests(unittest.TestCase):
             origin = f"http://127.0.0.1:{self.httpd.server_port}"
             self.assertEqual(self.get("/api/sessions", {"Origin": origin})[0], 200)
             sessions.assert_called_once()
+
+    def test_public_config_matches_the_dedicated_default_origin(self) -> None:
+        example = json.loads(
+            (Path(__file__).resolve().parents[1] / "config" / "sidecar.config.example.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            example["panel"]["allowed_origins"],
+            ["https://app.promptsidecar.com"],
+        )
+        self.assertEqual(
+            server.DEFAULT_SIDECAR_CONFIG["panel"]["allowed_origins"],
+            ["https://app.promptsidecar.com"],
+        )
+
+    def test_default_origins_do_not_trust_shared_pages_host(self) -> None:
+        with patch.object(
+            server,
+            "load_sidecar_config",
+            return_value=server.DEFAULT_SIDECAR_CONFIG,
+        ), patch.dict(
+            os.environ,
+            {"PROMPT_SIDECAR_ALLOWED_ORIGINS": ""},
+            clear=False,
+        ):
+            origins = server.panel_allowed_origins()
+        self.assertIn("https://app.promptsidecar.com", origins)
+        self.assertNotIn("https://wln-na.github.io", origins)
+        self.assertEqual(
+            server.DEFAULT_SIDECAR_CONFIG["panel"]["allowed_origins"],
+            ["https://app.promptsidecar.com"],
+        )
 
     def test_configured_https_panel_origin_gets_bootstrap_and_cors(self) -> None:
         origin = "https://app.promptsidecar.com"
