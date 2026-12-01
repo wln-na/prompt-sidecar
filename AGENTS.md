@@ -30,7 +30,6 @@
 | 轮次解析、下一步分析与投递 | `backend/codex_turns.py`、`backend/dsh_turns.py`、`backend/turn_continuation.py` |
 | 页面交互与样式 | `frontend/app.js`、`frontend/index.html`、`frontend/styles.css`、`frontend/theme.js` |
 | 前端会话、设置、计划模型 | `frontend/modules/` |
-| 浏览器侧边栏 | `extension/` |
 | 宿主集成 | `dsh-plugin/`、`claude-plugin/`、`workbuddy-extension/` |
 | 启动、安装、打包与检查 | `scripts/`、`.github/workflows/` |
 
@@ -66,7 +65,8 @@ WorkBuddy 扩展另有 `workbuddy-extension/prompt-sidecar-workbuddy/test/`。
   `config/sidecar.config.json` 保持私有，不把真实值复制到示例、测试或文档。
 - 保留本机同源访问、路径边界、符号链接和读取大小限制；不要为方便调试放宽这些限制。
 
-发布目录以工作流和打包脚本为准。Pages 使用 `frontend/`，不要把整个仓库复制到发布目录。
+Sidecar 只通过本地服务器提供 `frontend/`；项目不维护公网页面或浏览器侧边栏发布物。
+WorkBuddy 扩展仍按自己的打包脚本和受控发布目录处理。
 Git 忽略、文件跟踪状态和发布包内容分别检查，不能仅凭 `.gitignore` 判断没有泄露。
 
 ## 验证命令

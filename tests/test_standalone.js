@@ -228,7 +228,7 @@ async function harness({
     const unexpected = [];
     const routes = new Map([
         ["GET /api/bootstrap", () => ({
-            kind: "prompt-sidecar-local", version: "0.4.0", panel_mode: "hosted",
+            kind: "prompt-sidecar-local", version: "0.4.0", panel_mode: "local",
             api_base: "http://127.0.0.1:9876", local_only: true,
             capabilities: ["sessions", "context", "polish", "next_step", "send",
                 ...(projectSuggestion ? ["project_space"] : [])],

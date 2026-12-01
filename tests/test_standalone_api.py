@@ -92,7 +92,7 @@ class StandaloneApiTests(unittest.TestCase):
         status, result = self.request("GET", "/api/bootstrap")
         self.assertEqual(status, 200)
         self.assertEqual(result["kind"], "prompt-sidecar-local")
-        self.assertEqual(result["panel_mode"], "hosted")
+        self.assertEqual(result["panel_mode"], "local")
         self.assertTrue(result["api_base"].startswith("http://127.0.0.1:"))
         self.assertIn("sessions", result["capabilities"])
 
@@ -137,7 +137,7 @@ class StandaloneApiTests(unittest.TestCase):
         self.assertEqual(result["install_mode"], "managed-copy")
         self.assertEqual(result["source_dir"], "/fixture/prompt-sidecar")
         self.assertIn("install-local.sh", result["installer_url"])
-        self.assertEqual(result["panel_url"], "https://app.promptsidecar.com/")
+        self.assertEqual(result["panel_url"], "http://127.0.0.1:9876/")
 
     def test_discovery_endpoint_returns_agent_session_summary(self) -> None:
         discovery = {
@@ -179,7 +179,7 @@ class StandaloneApiTests(unittest.TestCase):
         self.assertFalse(by_source["openhands"]["enabled"])
 
     def test_hosted_panel_preflight_returns_cors_contract(self) -> None:
-        origin = "https://app.promptsidecar.com"
+        origin = "https://panel.example"
         with patch.object(server, "panel_allowed_origins", return_value={origin}):
             status, result = self.request(
                 "OPTIONS",

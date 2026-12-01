@@ -121,7 +121,7 @@ worktree 有变化时，页面会要求重新生成。
 | WorkBuddy Local | 从本地 SQLite 和 JSONL 获取会话目录，按目录建议项目，规则手动指定。 |
 | Cursor Cloud、GitHub Copilot Tasks、WorkBuddy Cloud | 可为绑定的远程会话手选本机项目和来源。远程目录保留为会话信息。 |
 
-项目空间是本机同源功能。托管面板会提供入口打开本机页面。适用的规则和手选资料的文本、
+项目空间仅在本机同源页面使用。适用的规则和手选资料的文本、
 相对路径及适用范围会在文件和请求大小上限内传给配置的润色模型。开启上下文选项时，
 润色还会使用选中会话的上下文。续接会使用会话历史。Sidecar 限制跨目录的引用和符号链接，
 并在链接 worktree 中仅发现当前 checkout 的规则。环境变量、启动参数、Desktop 特殊行为、
@@ -180,13 +180,12 @@ prompt-sidecar/
 │   ├── claude_rule_loads.py      # 可选的 Claude 规则加载记录 hook
 │   └── mcp_server.py             # 豆包工作使用的只读 stdio MCP 服务
 ├── frontend/
-│   ├── index.html                # 本机页面与托管面板共用入口
+│   ├── index.html                # 本机页面入口
 │   ├── app.js                    # 面板交互、接入向导与 API 请求
 │   ├── theme.js                  # 主题偏好与切换
 │   ├── styles.css
 │   ├── favicon.svg
 │   └── prompt-flow.svg
-├── extension/                    # Chrome / Edge 侧边栏扩展，嵌入托管面板
 ├── dsh-plugin/prompt-sidecar-bridge/ # DSH 宿主内的 HTTP 桥接插件
 ├── claude-plugin/                # Claude 插件描述、hook 和会话 socket 登记脚本
 ├── workbuddy-extension/prompt-sidecar-workbuddy/
@@ -204,7 +203,6 @@ prompt-sidecar/
 │   ├── generate_launch_agent.py  # 生成本机 plist
 │   ├── install-local.sh          # macOS 安装与更新
 │   ├── setup-claude-inbox.sh     # 配置 Claude 会话登记 hook
-│   ├── package_extension.sh      # Side Panel zip 打包
 │   ├── package_workbuddy_extension.mjs # WorkBuddy 扩展打包与签名
 │   ├── check.sh                  # 本地检查入口，创建独立临时工作区
 │   ├── with-temp.mjs             # 在独立临时工作区中执行开发命令
@@ -215,14 +213,14 @@ prompt-sidecar/
 │   └── prompt_sidecar_mcp.py     # MCP 旧启动路径的兼容入口
 ├── requirements/test.txt         # Python 测试依赖
 ├── tests/                        # 后端、前端、桥接和脚本回归测试
-├── .github/workflows/            # 完整检查、Pages 部署与侧边栏扩展打包
+├── .github/workflows/            # 完整仓库检查
 ├── .githooks/pre-push            # 推送前检查
 ├── .gitignore
 └── README.md
 ```
 
-`backend/server.py` 直接提供 `frontend/` 的静态资源；Pages 工作流也以 `frontend/`
-为发布目录。WorkBuddy 扩展的说明和测试随扩展源码放置。
+`backend/server.py` 直接提供 `frontend/` 的静态资源；项目只通过 `127.0.0.1:9876`
+访问 Sidecar 页面。WorkBuddy 扩展的说明和测试随扩展源码放置。
 
 本机还可能有以下目录；Git 忽略规则以 `.gitignore` 为准：
 
@@ -230,7 +228,7 @@ prompt-sidecar/
 | --- | --- | --- |
 | `docs/` | 本地方案、计划和审计材料 | 已忽略；其他 checkout 不保证存在 |
 | `memory/` | 本项目的本地记忆资料 | 已忽略；按需存在 |
-| `design/prototypes/` | 本地交互原型与设计评审材料 | 已忽略；不进入公开仓库或 Pages |
+| `design/prototypes/` | 本地交互原型与设计评审材料 | 已忽略；不进入公开仓库或发布包 |
 | `public/prototypes/` | 本地原型材料 | 已忽略；与设计原型分开 |
 | `dist/` | 侧边栏 zip、WorkBuddy 发布文件和组装后的提交包 | 已忽略；由源码与发布材料生成 |
 | `.local/tmp/` | 每次检查、开发命令和 WorkBuddy 打包的独立临时工作区 | 已忽略；命令结束时定向清理 |
@@ -347,8 +345,8 @@ Sidecar 从各 Agent 的原有存储读取历史，当前没有单独落盘的�
 ### 浏览器状态与内存缓存
 
 浏览器使用 `localStorage` 保存润色模型选择、主题、接入向导状态、提示词用户标识、
-最近会话展示数量上限和手动粘贴的 fallback context。它们按页面来源隔离，
-本机页面与托管页面不会自动共享。清理站点数据会清除这些值，fallback context
+最近会话展示数量上限和手动粘贴的 fallback context。它们按本机页面的 origin 隔离；
+清理站点数据会清除这些值，fallback context
 中的文本也会随之丢失；后端的提示词 profile 不受影响。
 
 草稿、生成结果和项目选择主要保存在当前页面状态中；刷新后需重新生成草稿。
@@ -430,103 +428,21 @@ node scripts/with-temp.mjs -- node tests/test_dsh_token.js
 推送前扫描需要 `gitleaks`。前端使用原生 JavaScript，无需 npm 安装或构建。
 OpenClaw 桥额外需要提供 `websockets.sync` 的 `websockets` 包。
 
-新克隆后，在项目根目录运行以下命令以前台方式启动：
+## 运行边界
+
+- **Prompt Sidecar Local**：只监听 `127.0.0.1:9876`，负责本机页面、Bridge 和会话访问。
+- **Prompt Sidecar Bridge**：Codex、DSH、Claude 等 Agent 的会话读取和发送适配器。
+- Sidecar 不维护公网面板、托管域名或浏览器侧边栏发布物。
+
+`backend/server.py` 直接提供 `frontend/` 静态资源。新克隆后在项目根目录运行：
 
 ```bash
 python3 backend/server.py
 ```
 
-打开：`http://127.0.0.1:9876`
-
-## 产品边界
-
-- **Prompt Sidecar Web**：部署在 GitHub Pages 的静态面板，不读取用户文件。
-- **Prompt Sidecar Local**：监听 `127.0.0.1:9876` 的本机连接器，负责 Bridge 和会话。
-- **Prompt Sidecar Side Panel**：Chrome / Edge Manifest V3 扩展，嵌入 Web 面板。
-- **Prompt Sidecar Bridge**：Codex、DSH、Claude 等 Agent 的会话读取和发送适配器。
-
-网页本身不能直接访问用户电脑中的 Agent 文件，因此仍需安装并启动 Prompt Sidecar
-Local。Web、Local 和 Side Panel 是独立发布物；更新前端会重新部署 Web，更新后端需要
-重启用户电脑上的 Local。
-
-### Side Panel 扩展
-
-`extension/` 是 Chromium Manifest V3 扩展。它通过 `side_panel.default_path` 打开本地
-扩展页，再嵌入 `https://app.promptsidecar.com/`。侧边栏页面的请求来源是独立域名，
-因此继续使用现有 loopback CORS 和 Allowlist。
-
-开发版安装：
-
-1. 打开 Chrome 的 `chrome://extensions` 或 Edge 的 `edge://extensions`。
-2. 开启开发者模式。
-3. 选择“加载已解压的扩展程序”，指向仓库的 `extension/`。
-4. 点击工具栏中的 Prompt Sidecar，或使用扩展菜单打开侧边栏。
-
-生成 zip：
-
-```bash
-./scripts/package_extension.sh
-# dist/prompt-sidecar-side-panel.zip
-```
-
-打包脚本只包含显式列出的运行文件，并拒绝符号链接；放入 `extension/` 的日志、
-会话记录等额外文件不会进入 zip。新增运行资源时须同步更新脚本中的文件白名单。
-
-推送 `extension/**` 后，`.github/workflows/package-extension.yml` 会验证并生成可下载的
-Actions artifact。扩展或打包脚本变更也会触发 Pages 部署，将 zip 发布到
-`https://app.promptsidecar.com/prompt-sidecar-side-panel.zip`，接入向导提供直接
-下载。当前版本尚未提交 Chrome Web Store 或 Edge Add-ons，正式商店安装仍是 **未验证**。
-
-如果面板和连接器使用不同端口，可以通过 `api` 查询参数指定本机 API，例如：
-
-```text
-https://app.promptsidecar.com/?api=http%3A%2F%2F127.0.0.1%3A9876
-```
-
-`api` 只接受 HTTP(S) loopback 地址；未指定时，本机页面使用当前来源，远程 HTTPS 面板
-默认尝试 `http://127.0.0.1:9876`。面板启动时先请求 `/api/bootstrap`，确认本机连接器
-在线后再读取桥接和会话。
-
-本机连接器默认只允许独立面板域 `https://app.promptsidecar.com`。自部署面板需要在
-`config/sidecar.config.json` 的 `panel.allowed_origins` 中加入完整来源，或设置环境变量：
-
-```bash
-PROMPT_SIDECAR_ALLOWED_ORIGINS=https://sidecar.example.com \
-    python3 backend/server.py
-```
-
-来源必须是完整的 `http` 或 `https` origin，不包含路径、查询参数或凭据。连接器只监听
-loopback；允许的 HTTPS 来源只能访问本机连接器，历史会话不会因为打开面板而自动上传到
-Prompt Sidecar 服务端。
-
-#### GitHub Pages 部署
-
-仓库提供 `.github/workflows/deploy-pages.yml`，会把 `frontend/` 发布为 GitHub Pages
-静态站点。工作流运行成功后，在仓库 Settings → Pages 中确认 Source 使用 GitHub
-Actions。
-
-项目子域名 `https://wln-na.github.io/prompt-sidecar/` 与同一 GitHub 账号下的其他
-Pages 项目共享 origin，不能作为本机连接器的默认信任来源。生产面板应在 Pages 的
-Custom domain 中绑定独立域名 `app.promptsidecar.com`，并在域名服务商添加 CNAME 记录；
-本机连接器默认只信任这个独立 origin。仅提交 `CNAME` 文件不会自动完成自定义域名配置。
-若确实要使用共享 Pages origin，必须显式加入本机 `panel.allowed_origins`，并了解该
-origin 下的其他页面也能访问 loopback API。
-
-自定义域名的 DNS 记录示例：
-
-```text
-app  CNAME  wln-na.github.io
-```
-
-DNS 生效后再开启 Enforce HTTPS，并用下面的命令验证：
-
-```bash
-dig +short app.promptsidecar.com CNAME
-curl -I https://app.promptsidecar.com/
-```
-
-公网面板部署和本机连接器是两件事。更新 `frontend/` 后需要重新运行 GitHub Actions；
-更新 `backend/server.py` 后需要重启每台用户电脑上的本机连接器。
+打开 `http://127.0.0.1:9876/` 即可使用。也可以使用后面的 macOS LaunchAgent
+启动方式。页面与 API 同源，不需要配置公网 origin；`panel.allowed_origins` 默认为空，
+只接受 loopback 同源访问。
 
 以上及后续命令均从项目根目录执行。前台自定义端口使用
 `python3 backend/server.py --port 9876`；macOS 常驻服务使用
@@ -541,7 +457,7 @@ macOS 用户可以下载并运行 `scripts/install-local.sh`。安装器会：
 
 1. 检测或下载稳定源码副本到 `~/Library/Application Support/PromptSidecar/`。
 2. 启动现有 LaunchAgent，默认监听 `127.0.0.1:9876`。
-3. 把安装方式、版本和时间写入用户级安装状态文件，供 Web 首次接入向导读取。
+3. 把安装方式、版本和时间写入用户级安装状态文件，供本机页面首次接入向导读取。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wln-na/prompt-sidecar/main/scripts/install-local.sh \
@@ -558,7 +474,7 @@ Claude、DSH 等已配置 Bridge 仍可工作。其他平台目前仍需从源�
 
 ### 首次接入向导
 
-首次打开 Web 面板会进入“接入向导”：
+首次打开本机页面会进入“接入向导”：
 
 1. 请求 `/api/bootstrap` 检测 Local 是否运行。
 2. 请求 `/api/install-status` 显示安装方式、版本和配置路径。
@@ -604,8 +520,7 @@ HTTP 重定向；代理需要配置最终 endpoint，不能依赖重定向转发
 Codex `config.toml`。
 
 服务用于本机单用户场景。GET 和 POST 都校验本机来源及浏览器同源请求，
-静态服务仅暴露 `frontend/` 中的页面资源。
-公开源代码不等于部署公网服务；当前没有多用户身份认证或公网部署流程。
+静态服务仅暴露 `frontend/` 中的页面资源。项目不包含公网面板、多用户认证或远程部署流程。
 
 ## 启停
 
@@ -669,8 +584,8 @@ PYTHON_BIN=.venv/bin/python bash scripts/check.sh
 ```
 
 当前没有仓库级 formatter 或 linter 配置。`.github/workflows/check.yml` 在 push、
-pull request 和手动触发时运行同一个 `scripts/check.sh`；Pages 部署和扩展打包仍由另外
-两个工作流负责。CI 通过不能替代真实宿主、浏览器或发布环境验收。
+pull request 和手动触发时运行同一个 `scripts/check.sh`。CI 通过不能替代真实宿主、
+浏览器或发布环境验收。
 
 ## Bridge Registry
 

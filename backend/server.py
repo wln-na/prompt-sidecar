@@ -256,9 +256,7 @@ except ImportError:  # pragma: no cover - depends on interpreter version
 
 DEFAULT_SIDECAR_CONFIG: dict[str, Any] = {
     "panel": {
-        "allowed_origins": [
-            "https://app.promptsidecar.com",
-        ],
+        "allowed_origins": [],
     },
     "orchestrator": {
         "poll_interval_seconds": 1.0,
@@ -3730,7 +3728,7 @@ def install_status() -> dict[str, Any]:
         "marker_path": str(marker_path),
         "marker_detected": bool(marker),
         "installed_at": str(marker.get("installed_at") or ""),
-        "panel_url": "https://app.promptsidecar.com/",
+        "panel_url": "http://127.0.0.1:9876/",
         "installer_url": (
             "https://raw.githubusercontent.com/wln-na/prompt-sidecar/main/scripts/install-local.sh"
         ),
@@ -4514,7 +4512,7 @@ def hosted_context_project_space(
 
 
 def hosted_context_memory() -> dict[str, Any]:
-    message = "请在本机 Side Panel 页面查看项目资料与全局记忆"
+    message = "请在本机 Sidecar 页面查看项目资料与全局记忆"
     return {
         "status": "unavailable",
         "project": {"status": "unavailable", "path": "", "message": message},
@@ -6025,7 +6023,7 @@ class PromptSidecarHandler(LocalHttpHandler):
                     "ok": True,
                     "kind": "prompt-sidecar-local",
                     "version": APP_VERSION,
-                    "panel_mode": "hosted",
+                    "panel_mode": "local",
                     "api_base": f"http://127.0.0.1:{port}",
                     "local_only": True,
                     "capabilities": [

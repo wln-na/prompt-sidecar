@@ -93,21 +93,15 @@ class HttpAccessTests(unittest.TestCase):
             self.assertEqual(self.get("/api/sessions", {"Origin": origin})[0], 200)
             sessions.assert_called_once()
 
-    def test_public_config_matches_the_dedicated_default_origin(self) -> None:
+    def test_public_config_defaults_to_local_same_origin_only(self) -> None:
         example = json.loads(
             (Path(__file__).resolve().parents[1] / "config" / "sidecar.config.example.json")
             .read_text(encoding="utf-8")
         )
-        self.assertEqual(
-            example["panel"]["allowed_origins"],
-            ["https://app.promptsidecar.com"],
-        )
-        self.assertEqual(
-            server.DEFAULT_SIDECAR_CONFIG["panel"]["allowed_origins"],
-            ["https://app.promptsidecar.com"],
-        )
+        self.assertEqual(example["panel"]["allowed_origins"], [])
+        self.assertEqual(server.DEFAULT_SIDECAR_CONFIG["panel"]["allowed_origins"], [])
 
-    def test_default_origins_do_not_trust_shared_pages_host(self) -> None:
+    def test_default_origins_do_not_trust_hosted_panels(self) -> None:
         with patch.object(
             server,
             "load_sidecar_config",
@@ -118,15 +112,11 @@ class HttpAccessTests(unittest.TestCase):
             clear=False,
         ):
             origins = server.panel_allowed_origins()
-        self.assertIn("https://app.promptsidecar.com", origins)
-        self.assertNotIn("https://wln-na.github.io", origins)
-        self.assertEqual(
-            server.DEFAULT_SIDECAR_CONFIG["panel"]["allowed_origins"],
-            ["https://app.promptsidecar.com"],
-        )
+        self.assertEqual(origins, set())
+        self.assertEqual(server.DEFAULT_SIDECAR_CONFIG["panel"]["allowed_origins"], [])
 
-    def test_configured_https_panel_origin_gets_bootstrap_and_cors(self) -> None:
-        origin = "https://app.promptsidecar.com"
+    def test_explicitly_configured_panel_origin_gets_bootstrap_and_cors(self) -> None:
+        origin = "https://panel.example"
         headers = {
             "Host": f"127.0.0.1:{self.httpd.server_port}",
             "Origin": origin,
@@ -148,7 +138,7 @@ class HttpAccessTests(unittest.TestCase):
         self.assertEqual(response.getheader("Vary"), "Origin")
         payload = __import__("json").loads(body)
         self.assertEqual(payload["kind"], "prompt-sidecar-local")
-        self.assertEqual(payload["panel_mode"], "hosted")
+        self.assertEqual(payload["panel_mode"], "local")
         self.assertTrue(payload["api_base"].startswith("http://127.0.0.1:"))
 
 

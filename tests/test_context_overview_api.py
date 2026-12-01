@@ -145,7 +145,7 @@ class ContextOverviewTests(unittest.TestCase):
         self.assertEqual(result["memory"]["status"], "unavailable")
         self.assertEqual(
             result["memory"]["message"],
-            "请在本机 Side Panel 页面查看项目资料与全局记忆",
+            "请在本机 Sidecar 页面查看项目资料与全局记忆",
         )
         self.assertEqual(result["skills"]["status"], "ready")
         self.assertIn("runtime", result)
