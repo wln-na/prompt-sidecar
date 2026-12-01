@@ -46,7 +46,7 @@ class RepositoryHygieneTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", workflow)
         self.assertIn("fetch-depth: 0", workflow)
         self.assertIn("requirements/test.txt", workflow)
-        self.assertIn("github.com/gitleaks/gitleaks/v8@v8.30.1", workflow)
+        self.assertIn("github.com/zricethezav/gitleaks/v8@v8.30.1", workflow)
         self.assertIn("bash scripts/check.sh", workflow)
         self.assertIn("PYTHON_BIN: python", workflow)
 
