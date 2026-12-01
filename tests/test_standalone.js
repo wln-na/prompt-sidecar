@@ -309,6 +309,7 @@ async function harness({
                 removeItem: (key) => storage.delete(key),
             },
             addEventListener: (...args) => windowEvents.addEventListener(...args),
+            clearTimeout: (id) => timers.delete(id),
         },
         history: {
             replaceState(_state, _title, url) { location.href = new URL(url, location).href; },
@@ -3342,6 +3343,50 @@ test("orchestrator auto-accept switch persists to the run policy", async () => {
     assert.deepEqual(JSON.parse(request.body), { auto_accept_l1: true });
     assert.equal(toggle.checked, true);
     assert.match(h.elements.get("#orchestrator-summary").innerHTML, /L1 自动/);
+});
+
+test("late orchestrator mutations cannot bind a different session", async () => {
+    const plan = planningFixture();
+    const detail = {
+        run: {
+            run_id: "run-one", status: "created",
+            policy: { auto_accept_l1: false },
+        },
+        task: plan.tasks[0], attempts: [], worktrees: [], events: [], plan_error: "",
+    };
+    const started = deferred();
+    const policy = deferred();
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/orchestrator/runs/run-one", () => detail],
+        ["POST /api/orchestrator/runs/run-one/start", () => started.promise],
+        ["POST /api/orchestrator/runs/run-one/policy", () => policy.promise],
+    ] });
+    const key = (sessionId) => `prompt-sidecar-orchestrator-run:local:codex:${sessionId}`;
+    h.run(`window.localStorage.setItem(${JSON.stringify(key("session-one"))}, "run-one")`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+
+    const startRequest = h.run("startOrchestratorRun()");
+    await h.run('loadContext("session-two", "codex")');
+    started.resolve({
+        ok: true,
+        run: { run_id: "run-one", status: "running", policy: { auto_accept_l1: false } },
+    });
+    await startRequest;
+    assert.equal(h.run("orchestratorRun"), null);
+    assert.equal(h.run(`window.localStorage.getItem(${JSON.stringify(key("session-two"))})`), null);
+
+    detail.run = { run_id: "run-one", status: "running", policy: { auto_accept_l1: false } };
+    h.run(`window.localStorage.setItem(${JSON.stringify(key("session-one"))}, "run-one")`);
+    await h.run('loadContext("session-one", "codex")');
+    const policyRequest = h.run("updateOrchestratorAutoAccept(true)");
+    await h.run('loadContext("session-two", "codex")');
+    policy.resolve({
+        ok: true,
+        run: { run_id: "run-one", status: "running", policy: { auto_accept_l1: true } },
+    });
+    await policyRequest;
+    assert.equal(h.run("orchestratorRun"), null);
+    assert.equal(h.run(`window.localStorage.getItem(${JSON.stringify(key("session-two"))})`), null);
 });
 
 test("failed orchestrator run can be recovered to paused without resending", async () => {

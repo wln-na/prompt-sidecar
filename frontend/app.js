@@ -71,6 +71,13 @@ const state = {
     fallbackContext: storageGet("prompt-sidecar-fallback-context"),
     onboardingBusy: false,
 };
+
+const SessionModelApi = globalThis.PromptSidecarSessionModel || null;
+const SettingsModelApi = globalThis.PromptSidecarSettingsModel || null;
+const PlanModelApi = globalThis.PromptSidecarPlanModel || null;
+const sessionModel = SessionModelApi ? new SessionModelApi.SessionModel(state.sessions) : null;
+const settingsModel = SettingsModelApi ? new SettingsModelApi.SettingsModel() : null;
+
 const $ = (selector) => document.querySelector(selector);
 const draftEl = $("#draft");
 const draftUndoButton = $("#draft-undo");
@@ -478,6 +485,7 @@ function showToast(message) {
 }
 
 function sourceKey(source) {
+    if (SessionModelApi) return SessionModelApi.sourceKey(source);
     const key = String(source || "generic")
         .trim()
         .toLowerCase()
@@ -487,20 +495,25 @@ function sourceKey(source) {
 }
 
 // Some sources are channels of the same product; the picker lists one platform for them.
-const SOURCE_PLATFORMS = { claude_desktop: "claude" };
-const PLATFORM_LABELS = { claude: "Claude" };
-const CHANNEL_LABELS = { claude: "CLI", claude_desktop: "桌面 App" };
+const SOURCE_PLATFORMS = SessionModelApi?.SOURCE_PLATFORMS
+    || { claude_desktop: "claude" };
+const PLATFORM_LABELS = SessionModelApi?.PLATFORM_LABELS || { claude: "Claude" };
+const CHANNEL_LABELS = SessionModelApi?.CHANNEL_LABELS
+    || { claude: "CLI", claude_desktop: "桌面 App" };
 
 function sessionPlatform(source) {
+    if (SessionModelApi) return SessionModelApi.sessionPlatform(source);
     const key = String(source || "").trim();
     return SOURCE_PLATFORMS[key] || key;
 }
 
 function platformLabel(platform) {
+    if (SessionModelApi) return SessionModelApi.platformLabel(platform, sourceLabel);
     return PLATFORM_LABELS[platform] || sourceLabel(platform);
 }
 
 function channelLabel(source) {
+    if (SessionModelApi) return SessionModelApi.channelLabel(source);
     return CHANNEL_LABELS[source] || "";
 }
 
@@ -1166,19 +1179,22 @@ function updateBindingSummary(title, sessionId, source) {
 }
 
 function latestSessionForSource(source) {
-    const candidates = state.sessions
+    if (sessionModel) return sessionModel.latestForSource(source);
+    return state.sessions
         .filter((session) => session.source === source && session.session_id)
-        .sort((left, right) => Number(right.recency_at || 0) - Number(left.recency_at || 0));
-    return candidates[0] || null;
+        .sort((left, right) => Number(right.recency_at || 0) - Number(left.recency_at || 0))[0]
+        || null;
 }
 
 function staleLatestSession() {
     if (!state.sessionId || !state.source) return null;
     const latest = latestSessionForSource(state.source);
     if (!latest || latest.session_id === state.sessionId) return null;
-    const current = state.sessions.find((session) => (
-        session.source === state.source && session.session_id === state.sessionId
-    ));
+    const current = sessionModel
+        ? sessionModel.find(state.source, state.sessionId)
+        : state.sessions.find((session) => (
+            session.source === state.source && session.session_id === state.sessionId
+        ));
     if (current && Number(latest.recency_at || 0) <= Number(current.recency_at || 0)) return null;
     return latest;
 }
@@ -1202,11 +1218,13 @@ function switchToLatestSession() {
 }
 
 function projectName(cwd) {
+    if (SessionModelApi) return SessionModelApi.projectName(cwd);
     const parts = String(cwd || "").split(/[\\/]/).filter(Boolean);
     return parts.at(-1) || "未识别项目";
 }
 
 function sessionProjectPath(session) {
+    if (SessionModelApi) return SessionModelApi.sessionProjectPath(session);
     const cwd = String(session.cwd || "").trim().replaceAll("\\", "/");
     const path = cwd.replace(/\/+$/, "") || (cwd.startsWith("/") ? "/" : "");
     // A sandbox placeholder is not evidence of a session's project.
@@ -1214,6 +1232,7 @@ function sessionProjectPath(session) {
 }
 
 function sessionProjectGroups(sessions) {
+    if (sessionModel) return sessionModel.projectGroups(sessions);
     const projects = new Map();
     sessions.forEach((session) => {
         const path = sessionProjectPath(session);
@@ -1239,6 +1258,7 @@ function cleanSessionId(value) {
 }
 
 function sessionPlatformSources() {
+    if (sessionModel) return sessionModel.platformSources();
     const platforms = new Map();
     state.sessions.forEach((session) => {
         const platform = sessionPlatform(session.source);
@@ -1258,21 +1278,24 @@ function sessionPlatformSources() {
 
 const RECENT_SESSIONS_LIMIT = 3;
 const RECENT_SESSIONS_STORAGE_KEY = "prompt-sidecar-recent-limit-v1";
-const platformChannelFilters = new Map();
-const sessionProjectExpansion = new Map();
+const platformChannelFilters = sessionModel?.channelFilters || new Map();
+const sessionProjectExpansion = sessionModel?.projectExpansion || new Map();
 let activeProjectConfigPath = null;
 
 function activeChannel(platform = state.sessionSourceFilter) {
+    if (sessionModel) return sessionModel.activeChannel(platform);
     return platformChannelFilters.get(platform) || null;
 }
 
 function sessionMatchesPlatform(session, platform, channel) {
+    if (sessionModel) return sessionModel.matches(session, platform, channel);
     if (platform !== "all" && sessionPlatform(session.source) !== platform) return false;
     if (channel && (session.source || "") !== channel) return false;
     return true;
 }
 
 function platformChannels(platform) {
+    if (sessionModel) return sessionModel.channels(platform);
     const channels = new Map();
     state.sessions.forEach((session) => {
         const source = session.source || "";
@@ -1284,11 +1307,13 @@ function platformChannels(platform) {
 }
 
 function projectGroupExpanded(path) {
+    if (sessionModel) return sessionModel.isProjectExpanded(path);
     return sessionProjectExpansion.get(path) !== false;
 }
 
 function setProjectGroupExpanded(group, path, expanded) {
-    sessionProjectExpansion.set(path, expanded);
+    if (sessionModel) sessionModel.setProjectExpanded(path, expanded);
+    else sessionProjectExpansion.set(path, expanded);
     const items = group.querySelector(".session-group-items") || group.projectItems;
     items?.classList.toggle("hidden", !expanded);
     const button = group.querySelector('[data-project-action="toggle"]');
@@ -1342,6 +1367,7 @@ function recentSessionsLimit() {
 }
 
 function recentSessions(sessions) {
+    if (sessionModel) return sessionModel.recent(sessions, recentSessionsLimit());
     return sessions.slice(0, recentSessionsLimit());
 }
 
@@ -1576,6 +1602,7 @@ function settingsSourceLabel(source, bridge = bridgeFor(source)) {
 }
 
 function bridgeChildPathFields(source, bridge) {
+    if (SettingsModelApi) return SettingsModelApi.bridgeChildPathFields(source, bridge);
     const adapter = String(bridge.adapter || source).trim();
     return {
         dsh: ["sessions_dir", "workspace_storage", "token_file"],
@@ -1587,6 +1614,10 @@ function bridgeChildPathFields(source, bridge) {
 }
 
 function visibleBridgeFields(source, bridge) {
+    if (SettingsModelApi) {
+        const keys = SettingsModelApi.visibleBridgeFieldKeys(source, bridge);
+        return BRIDGE_FIELDS.filter((field) => keys.has(field.key));
+    }
     const common = new Set([
         "adapter", "label", "transport", "surface", "endpoint", "auth_ref",
         "session_binding", "timeout_ms", "retry_count",
@@ -1624,6 +1655,7 @@ function bridgeFieldsHtml(source, bridge) {
 }
 
 function modelSelectionConfigFor(bridge) {
+    if (SettingsModelApi) return SettingsModelApi.modelSelectionConfig(bridge);
     const value = bridge && bridge.model_selection && typeof bridge.model_selection === "object"
         ? bridge.model_selection
         : {};
@@ -1631,6 +1663,28 @@ function modelSelectionConfigFor(bridge) {
         mode: value.mode === "explicit" ? "explicit" : "bridge_default",
         model_id: String(value.model_id || ""),
     };
+}
+
+function bridgePayloadFallback(bridges) {
+    const payload = {};
+    Object.entries(bridges).forEach(([source, bridge]) => {
+        const childPaths = new Set(bridgeChildPathFields(source, bridge));
+        const entry = {
+            enabled: bridge.enabled !== false,
+            read_only: bridge.read_only === true,
+        };
+        BRIDGE_FIELDS.forEach(({ key }) => {
+            if (bridge[key] !== undefined && (bridge[key] !== "" || childPaths.has(key))) {
+                entry[key] = bridge[key];
+            }
+        });
+        if (bridge.model_selection && typeof bridge.model_selection === "object") {
+            entry.model_selection = modelSelectionConfigFor(bridge);
+        }
+        if (bridge.auth_ref === "") entry.auth_ref = "";
+        payload[source] = entry;
+    });
+    return payload;
 }
 
 function modelSelectionHtml(source, bridge) {
@@ -2820,27 +2874,12 @@ async function saveSettings() {
         showToast(error.message || "配置不合法");
         return;
     }
-    const bridges = {};
-    Object.entries(state.bridges).forEach(([source, bridge]) => {
-        const childPaths = new Set(bridgeChildPathFields(source, bridge));
-        const entry = {
-            enabled: bridge.enabled !== false,
-            read_only: bridge.read_only === true,
-        };
-        BRIDGE_FIELDS.forEach(({ key }) => {
-            if (bridge[key] !== undefined && (bridge[key] !== "" || childPaths.has(key))) {
-                entry[key] = bridge[key];
-            }
-        });
-        if (bridge.model_selection && typeof bridge.model_selection === "object") {
-            entry.model_selection = {
-                mode: bridge.model_selection.mode === "explicit" ? "explicit" : "bridge_default",
-                model_id: String(bridge.model_selection.model_id || ""),
-            };
-        }
-        if (bridge.auth_ref === "") entry.auth_ref = "";
-        bridges[source] = entry;
-    });
+    if (settingsModel) settingsModel.bridges = state.bridges;
+    const bridges = settingsModel
+        ? settingsModel.payload(BRIDGE_FIELDS)
+        : SettingsModelApi
+            ? SettingsModelApi.bridgePayload(state.bridges, BRIDGE_FIELDS)
+            : bridgePayloadFallback(state.bridges);
     if (!Object.keys(bridges).length) {
         showToast("没有可保存的桥接配置");
         return;
@@ -2873,6 +2912,7 @@ async function refreshSessions() {
         state.sessions = sessions.sort(
             (left, right) => Number(right.recency_at || 0) - Number(left.recency_at || 0),
         );
+        if (sessionModel) state.sessions = sessionModel.replace(sessions);
     } catch {
         // Keep the last successful list while the local service reconnects.
     }
@@ -4507,6 +4547,7 @@ function orchestratorStatusLabel(status) {
 
 /** @param {object|null} task Current task. @returns {string[][]} Exact proposed argv lists. */
 function orchestratorVerificationCommands(task) {
+    if (PlanModelApi) return PlanModelApi.verificationCommands(task);
     const commands = new Map();
     for (const item of task?.items || []) {
         if (NEXT_STEP_TERMINAL_STATUSES.has(item.status)) continue;
@@ -4618,7 +4659,8 @@ async function loadOrchestratorRun({ quiet = false } = {}) {
         orchestratorRun = data;
         orchestratorMessage = data.plan_error || "";
     } catch (error) {
-        if (binding !== orchestratorBinding) return;
+        if (binding !== orchestratorBinding
+            || runId !== storageGet(orchestratorStorageKey())) return;
         orchestratorRun = null;
         if (error.status === 404) {
             storageSet(orchestratorStorageKey(), "");
@@ -4627,7 +4669,8 @@ async function loadOrchestratorRun({ quiet = false } = {}) {
             orchestratorMessage = error.message || "自动调度状态读取失败。";
         }
     } finally {
-        if (binding === orchestratorBinding) {
+        if (binding === orchestratorBinding
+            && runId === storageGet(orchestratorStorageKey())) {
             orchestratorBusy = false;
             renderNextStepPlan();
             scheduleOrchestratorRefresh(runId, binding);
@@ -4637,6 +4680,7 @@ async function loadOrchestratorRun({ quiet = false } = {}) {
 
 async function startOrchestratorRun() {
     if (orchestratorBusy || !nextStepPlan) return;
+    const binding = orchestratorBinding;
     const task = activeNextStepTask();
     if (!task) return;
     const allowedWritePaths = [...new Set((task.items || [])
@@ -4678,6 +4722,7 @@ async function startOrchestratorRun() {
                     },
                 }),
             }));
+            if (binding !== orchestratorBinding) return;
             run = created.run;
             storageSet(orchestratorStorageKey(), run.run_id);
         }
@@ -4685,19 +4730,24 @@ async function startOrchestratorRun() {
             promptApiUrl(`/api/orchestrator/runs/${encodeURIComponent(run.run_id)}/start`),
             promptRequestOptions({ method: "POST", body: "{}" }),
         );
+        if (binding !== orchestratorBinding) return;
         orchestratorRun = { run: started.run, task, attempts: [], worktrees: [], events: [] };
         orchestratorMessage = "已启动；状态会每 2 秒刷新。";
         await loadOrchestratorRun({ quiet: true });
     } catch (error) {
+        if (binding !== orchestratorBinding) return;
         orchestratorMessage = error.message || "启动自动调度失败。";
     } finally {
-        orchestratorBusy = false;
-        renderOrchestratorPanel();
+        if (binding === orchestratorBinding) {
+            orchestratorBusy = false;
+            renderOrchestratorPanel();
+        }
     }
 }
 
 async function updateOrchestratorAutoAccept(enabled) {
     storageSet(orchestratorAutoAcceptStorageKey(), enabled ? "1" : "0");
+    const binding = orchestratorBinding;
     const run = orchestratorRun?.run;
     if (!run) {
         renderOrchestratorPanel();
@@ -4718,19 +4768,24 @@ async function updateOrchestratorAutoAccept(enabled) {
                 body: JSON.stringify({ auto_accept_l1: enabled }),
             }),
         );
+        if (binding !== orchestratorBinding || orchestratorRun?.run?.run_id !== run.run_id) return;
         orchestratorRun.run = data.run;
         orchestratorMessage = enabled ? "后续 L1 验证结果将自动验收。" : "后续 L1 验证结果将等待人工验收。";
     } catch (error) {
+        if (binding !== orchestratorBinding) return;
         orchestratorMessage = error.message || "自动验收设置失败。";
     } finally {
-        orchestratorBusy = false;
-        renderOrchestratorPanel();
+        if (binding === orchestratorBinding) {
+            orchestratorBusy = false;
+            renderOrchestratorPanel();
+        }
     }
 }
 
 async function changeOrchestratorState(action) {
     const run = orchestratorRun?.run;
     if (!run || orchestratorBusy) return;
+    const binding = orchestratorBinding;
     orchestratorBusy = true;
     orchestratorMessage = action === "pause" ? "正在暂停…" : "正在恢复…";
     renderOrchestratorPanel();
@@ -4776,6 +4831,7 @@ async function recoverOrchestratorRun() {
 }
 
 function activeNextStepTask() {
+    if (PlanModelApi) return PlanModelApi.activeTask(nextStepPlan);
     return nextStepPlan?.tasks.find((task) => task.id === nextStepPlan.active_task_id);
 }
 
@@ -4784,15 +4840,16 @@ function sortedNextStepItems(task) {
     return task?.items || [];
 }
 
-const NEXT_STEP_TERMINAL_STATUSES = new Set([
-    "completed", "cancelled", "superseded", "skipped",
-]);
+const NEXT_STEP_TERMINAL_STATUSES = PlanModelApi?.TERMINAL_STATUSES
+    || new Set(["completed", "cancelled", "superseded", "skipped"]);
 
 function isNextStepTerminal(item) {
+    if (PlanModelApi) return PlanModelApi.isTerminal(item);
     return NEXT_STEP_TERMINAL_STATUSES.has(item?.status);
 }
 
 function activeNextStepItems(task) {
+    if (PlanModelApi) return PlanModelApi.activeItems(task);
     return sortedNextStepItems(task).filter((item) => !isNextStepTerminal(item));
 }
 
@@ -4804,6 +4861,14 @@ function nextStepItemReady(task, item) {
 }
 
 function nextStepPlanLocked() {
+    if (PlanModelApi) {
+        return PlanModelApi.planLocked({
+            planBusy: nextStepPlanBusy,
+            busy: state.busy,
+            sending: state.sending,
+            analysis: nextStepAnalysis,
+        });
+    }
     return Boolean(nextStepPlanBusy || state.busy || state.sending
         || nextStepAnalysis?.pending || nextStepAnalysis?.polling);
 }

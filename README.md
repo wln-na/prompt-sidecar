@@ -249,14 +249,20 @@ README 中。这些文件未纳入 Git，现有启动、检查和打包脚本也
 
 ### 架构与代码约定
 
-当前顶层按后端、前端及宿主集成划分。`backend/bridges/` 定义契约和注册表，
-`server.py` 负责 HTTP 路由及桥接实现，项目资料、记忆发现、提示词配置、轮次解析和
-续接逻辑已有独立模块。前端以普通 script 加载 `app.js`，共用页面状态。
+当前顶层按后端、前端及宿主集成划分。`backend/bridges/` 定义桥接契约和注册表；
+`server.py` 保留组装入口、路由和宿主适配实现。模型配置与调用集中在
+`backend/model_service.py`，HTTP 访问策略与静态文件传输在 `backend/http_transport.py`，
+设置路由在 `backend/settings_routes.py`，桥接配置校验和网络重试分别在
+`backend/bridge_config.py`、`backend/bridge_transport.py`。这些模块通过显式依赖或薄包装
+复用原有行为，测试可直接构造实例，不必导入完整服务。
 
-开发脚本的公共临时目录逻辑集中在 `scripts/lib/`。暂不进一步拆分
-`server.py` 和 `app.js`：后端测试依赖 `server` 全局对象与函数替换，前端测试依赖
-同一作用域和源码加载顺序。后续拆分需同时建立明确的状态传递和测试入口，
-单纯移动文件不能消除这些耦合。
+前端继续无构建部署，`frontend/modules/` 直接保存会话筛选/分组、设置表单 payload 和
+计划终态/命令授权模型；浏览器按 `index.html` 的顺序先加载模块再加载 `app.js`，Node
+测试直接 `require()` 模块。`app.js` 仍是页面协调层，旧的源码作用域测试保留为集成回归，
+新增纯逻辑应优先进入独立模块并补直接测试。
+
+开发脚本的公共临时目录逻辑集中在 `scripts/lib/`。完整检查会递归检查前端模块语法并运行
+根目录全部 `tests/test_*.js`；真实宿主、真实模型和浏览器行为仍需单独验收。
 
 新增代码默认使用 4 空格缩进、每行最多 100 字符；Python 函数写类型注解，
 JavaScript 公共脚本函数用 JSDoc 描述参数与返回值。已有文件沿用相邻风格，

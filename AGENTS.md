@@ -18,7 +18,9 @@
 
 | 修改内容 | 优先阅读 |
 | --- | --- |
-| HTTP API、模型调用、平台桥接 | `backend/server.py`、`backend/bridges/` |
+| HTTP API、静态资源、本地访问策略 | `backend/server.py`、`backend/http_transport.py`、`backend/settings_routes.py` |
+| 模型配置、凭据与调用 | `backend/model_service.py` |
+| 平台桥接、配置校验与网络重试 | `backend/bridges/`、`backend/bridge_config.py`、`backend/bridge_transport.py` |
 | 项目关联、规则发现、文件引用 | `backend/project_space.py` |
 | 项目及全局记忆检索 | `backend/memory_context.py` |
 | 会话能力与技能目录 | `backend/context_runtime.py`、`backend/skill_catalog.py` |
@@ -27,6 +29,7 @@
 | 模式模板、用户提示词配置 | `backend/prompt_templates.py`、`backend/prompt_profiles.py` |
 | 轮次解析、下一步分析与投递 | `backend/codex_turns.py`、`backend/dsh_turns.py`、`backend/turn_continuation.py` |
 | 页面交互与样式 | `frontend/app.js`、`frontend/index.html`、`frontend/styles.css`、`frontend/theme.js` |
+| 前端会话、设置、计划模型 | `frontend/modules/` |
 | 浏览器侧边栏 | `extension/` |
 | 宿主集成 | `dsh-plugin/`、`claude-plugin/`、`workbuddy-extension/` |
 | 启动、安装、打包与检查 | `scripts/`、`.github/workflows/` |

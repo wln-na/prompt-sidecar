@@ -11,8 +11,8 @@ for test_file in tests/test_*.js; do
     node "$test_file"
 done
 node --test workbuddy-extension/prompt-sidecar-workbuddy/test/*.test.cjs
-for source_file in frontend/app.js frontend/theme.js dsh-plugin/prompt-sidecar-bridge/index.js \
-    extension/background.js extension/sidepanel.js \
+for source_file in frontend/app.js frontend/theme.js frontend/modules/*.js \
+    dsh-plugin/prompt-sidecar-bridge/index.js extension/background.js extension/sidepanel.js \
     workbuddy-extension/prompt-sidecar-workbuddy/server/index.cjs \
     scripts/package_workbuddy_extension.mjs scripts/with-temp.mjs \
     scripts/lib/temp-workspace.mjs; do

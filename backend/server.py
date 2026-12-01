@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import base64
 import json
-import ipaddress
 import os
 import re
 import selectors
@@ -16,17 +15,49 @@ import sqlite3
 import subprocess
 import sys
 import time
-import tomllib
 import uuid
 from collections.abc import Callable
 from datetime import datetime
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
+from urllib.request import Request, build_opener, urlopen
+
+from http_transport import (
+    HttpPolicy, LocalHttpHandler, normalized_origin as _normalized_origin,
+    request_path_without_query,
+)
+from request_errors import RequestError
+from settings_routes import SettingsRoutes, SettingsServices
+from model_service import (
+    DEFAULT_OPENAI_BASE_URL,
+    DEFAULT_POLISH_MODEL,
+    DEFAULT_POLISH_PROVIDER,
+    MAX_OUTPUT_TOKENS,
+    ModelService,
+    NoRequestRedirect,
+    load_codex_config as load_codex_config_file,
+    normalize_provider_models,
+    parse_response_text,
+)
+from bridge_config import (
+    DEFAULT_MODEL_SELECTION,
+    bridge_retry_count,
+    bridge_timeout_seconds,
+    bridge_token,
+    model_plan_for_send,
+    public_bridge_config,
+    sanitize_bridges as _sanitize_bridges,
+    validate_model_selection,
+)
+from bridge_transport import (
+    classify_cli_failure,
+    request_json_with_retry as request_json_with_retry_module,
+    retry_sleep as retry_sleep_module,
+)
 
 from bridges import (
     BRIDGE_REGISTRY,
@@ -36,7 +67,6 @@ from bridges import (
     BridgeHealth,
     BridgeUnavailableError,
     ContextPacket,
-    ModelSelectionConfig,
     SendResult,
     SessionBridge,
     SessionRecord,
@@ -52,7 +82,6 @@ from skill_catalog import SkillCatalogCache, SkillCatalogUnavailable, local_cwd,
 from skill_matching import PRESERVE_NAMED_SKILLS, SkillMatching
 from draft_analysis import (
     DRAFT_ANALYSIS_CONTRACT,
-    DRAFT_ANALYSIS_CONTRACT_VERSION,
     normalize_draft_analysis,
     unavailable_draft_analysis,
 )
@@ -71,7 +100,6 @@ from prompt_profiles import (
     export_prompt_document,
     imported_prompt_overrides,
     normalize_prompt_user,
-    prompt_profile_path,
     read_prompt_profile,
     resolve_prompt_user,
     write_prompt_profile,
@@ -92,9 +120,6 @@ CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
 STATE_DB = CODEX_HOME / "state_5.sqlite"
 GLOBAL_STATE = CODEX_HOME / ".codex-global-state.json"
 SIDECAR_URL_MARKER = "127.0.0.1:9876"
-DEFAULT_POLISH_PROVIDER = "openai"
-DEFAULT_POLISH_MODEL = "gpt-5.2"
-DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 CLAUDE_DESKTOP_SESSIONS_ROOT = (
     Path.home()
     / "Library"
@@ -170,12 +195,36 @@ MAX_CONTEXT_CHARS = 18_000
 MAX_MESSAGES = 18
 RECENT_DIALOGUE_LIMIT = 6
 RECENT_DIALOGUE_TEXT_CHARS = 600
-MAX_OUTPUT_TOKENS = 1_600
-class RequestError(RuntimeError):
-    def __init__(self, code: str, message: str, status: int = 409) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status = status
+
+def retry_sleep(attempt: int) -> None:
+    """Compatibility wrapper keeps test and caller patches at the server boundary."""
+    retry_sleep_module(attempt)
+
+
+def request_json_with_retry(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    payload: dict[str, Any] | None = None,
+    timeout_seconds: float = 30,
+    retry_count: int = 1,
+    preserve_http_errors: bool = False,
+    allow_redirects: bool = True,
+) -> dict[str, Any]:
+    """Compatibility wrapper with injectable server-level URL opener patches."""
+    return request_json_with_retry_module(
+        url,
+        method=method,
+        headers=headers,
+        payload=payload,
+        timeout_seconds=timeout_seconds,
+        retry_count=retry_count,
+        preserve_http_errors=preserve_http_errors,
+        allow_redirects=allow_redirects,
+        urlopen_callable=urlopen,
+        retry_sleep_callable=retry_sleep,
+    )
 
 
 CONFIG_PATH = APP_ROOT / "config" / "sidecar.config.json"
@@ -205,11 +254,6 @@ except ImportError:  # pragma: no cover - depends on interpreter version
 
     except ImportError:
         decompress_zstd = None  # type: ignore[assignment]
-
-DEFAULT_MODEL_SELECTION: ModelSelectionConfig = {
-    "mode": "bridge_default",
-    "model_id": "",
-}
 
 DEFAULT_SIDECAR_CONFIG: dict[str, Any] = {
     "panel": {
@@ -750,28 +794,6 @@ def prompt_preview_payload(
     }
 
 
-def _normalized_origin(value: Any) -> str:
-    text = str(value or "").strip().rstrip("/")
-    if not text:
-        return ""
-    parsed = urlsplit(text)
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.path not in {"", "/"}
-        or parsed.query
-        or parsed.fragment
-    ):
-        return ""
-    try:
-        parsed.port
-    except ValueError:
-        return ""
-    return text
-
-
 def panel_allowed_origins() -> set[str]:
     config = load_sidecar_config().get("panel", {})
     configured = config.get("allowed_origins", []) if isinstance(config, dict) else []
@@ -825,150 +847,39 @@ def polish_request_metadata(
 
 
 def load_codex_config() -> dict[str, Any]:
-    config_path = CODEX_HOME / "config.toml"
-    if not config_path.exists():
-        return {}
-    return tomllib.loads(config_path.read_text(encoding="utf-8"))
+    """Read the configured Codex TOML through the file-aware service helper."""
+    return load_codex_config_file(CODEX_HOME / "config.toml")
+
+
+MODEL_SERVICE = ModelService(
+    config_loader=lambda: load_codex_config(),
+    environ=os.environ,
+    opener_factory=build_opener,
+)
 
 
 def load_runtime_config(
     provider_name: str = "",
     model_id: str = "",
 ) -> dict[str, str]:
-    """Resolve one configured Codex provider/model pair for Sidecar model calls."""
-    data = load_codex_config()
-    selected_provider = provider_name.strip() or str(
-        data.get("model_provider", DEFAULT_POLISH_PROVIDER)
-    )
-    providers = data.get("model_providers", {})
-    provider = providers.get(selected_provider, {}) if isinstance(providers, dict) else {}
-    if provider_name and (
-        not isinstance(providers, dict) or selected_provider not in providers
-    ):
-        raise ValueError(f"未知的模型 Provider：{selected_provider}")
-    provider = provider if isinstance(provider, dict) else {}
-    base_url = str(provider.get("base_url", DEFAULT_OPENAI_BASE_URL))
-    model = model_id.strip() or str(data.get("model", DEFAULT_POLISH_MODEL))
-    token = _provider_token(provider, base_url)
-    return {
-        "base_url": base_url.rstrip("/"),
-        "model": model,
-        "provider": selected_provider,
-        "token": token,
-    }
+    """Compatibility wrapper; model resolution lives in ModelService."""
+    return MODEL_SERVICE.load_runtime_config(provider_name, model_id)
 
 
 def _provider_token(provider: dict[str, Any], base_url: str) -> str:
-    """Resolve explicit credentials, limiting implicit OpenAI keys to its HTTPS origin."""
-    token = str(provider.get("experimental_bearer_token", "")).strip()
-    env_key = str(provider.get("env_key", "")).strip()
-    if not token and env_key:
-        token = os.environ.get(env_key, "").strip()
-    if token:
-        return token
-    try:
-        parsed = urlsplit(base_url)
-        is_openai = (
-            not any(char.isspace() or ord(char) < 32 for char in base_url)
-            and parsed.scheme == "https"
-            and parsed.hostname == "api.openai.com"
-            and parsed.port in {None, 443}
-            and parsed.username is None
-            and parsed.password is None
-        )
-    except ValueError:
-        is_openai = False
-    return os.environ.get("OPENAI_API_KEY", "").strip() if is_openai else ""
+    """Compatibility wrapper for tests and callers that inspect credentials."""
+    return MODEL_SERVICE.provider_token(provider, base_url)
 
 
 def polish_provider_catalog() -> dict[str, Any]:
-    data = load_codex_config()
-    active_provider = str(data.get("model_provider", DEFAULT_POLISH_PROVIDER))
-    active_model = str(data.get("model", DEFAULT_POLISH_MODEL))
-    providers = data.get("model_providers", {})
-    entries: list[dict[str, Any]] = []
-    if isinstance(providers, dict):
-        for name, value in providers.items():
-            if not isinstance(value, dict):
-                continue
-            base_url = str(value.get("base_url", DEFAULT_OPENAI_BASE_URL)).rstrip("/")
-            has_auth = bool(_provider_token(value, base_url))
-            entries.append({
-                "id": str(name),
-                "label": str(name),
-                "base_url": base_url,
-                "active": str(name) == active_provider,
-                "has_auth": has_auth,
-            })
-    if active_provider not in {item["id"] for item in entries}:
-        entries.insert(0, {
-            "id": active_provider,
-            "label": active_provider,
-            "base_url": DEFAULT_OPENAI_BASE_URL,
-            "active": True,
-            "has_auth": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
-        })
-    return {
-        "active_provider": active_provider,
-        "active_model_id": active_model,
-        "providers": entries,
-    }
-
-
-def normalize_provider_models(data: Any) -> list[dict[str, str]]:
-    if isinstance(data, dict):
-        items = data.get("data", data.get("models", []))
-    else:
-        items = data
-    if not isinstance(items, list):
-        return []
-    models: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for item in items:
-        if isinstance(item, str):
-            model_id = item.strip()
-            label = model_id
-        elif isinstance(item, dict):
-            model_id = str(item.get("id") or item.get("slug") or item.get("model") or "").strip()
-            label = str(
-                item.get("display_name")
-                or item.get("displayName")
-                or item.get("label")
-                or model_id
-            ).strip()
-        else:
-            continue
-        if not model_id or model_id in seen:
-            continue
-        seen.add(model_id)
-        models.append({"id": model_id, "label": label or model_id})
-    models.sort(key=lambda item: (item["id"].casefold(), item["id"]))
-    return models
+    """Compatibility wrapper around the isolated provider catalog service."""
+    return MODEL_SERVICE.polish_provider_catalog()
 
 
 def list_polish_provider_models(provider_name: str) -> list[dict[str, str]]:
+    """Compatibility wrapper; runtime patching remains supported by callers."""
     runtime = load_runtime_config(provider_name=provider_name)
-    if not runtime["token"]:
-        raise BridgeAuthError(f"Provider {provider_name} 缺少可用认证。")
-    request = Request(
-        f"{runtime['base_url']}/models",
-        headers={
-            "Accept": "application/json",
-            "Authorization": f"Bearer {runtime['token']}",
-        },
-    )
-    try:
-        with build_opener(NoRequestRedirect()).open(request, timeout=10) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        raise RuntimeError(f"Provider {provider_name} 的模型列表返回 HTTP {exc.code}") from exc
-    except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Provider {provider_name} 的模型列表不可用：{exc}") from exc
-    return normalize_provider_models(payload)
-
-def request_path_without_query(target: str) -> str:
-    return urlparse(target).path or "/"
-
+    return MODEL_SERVICE.list_polish_provider_models(provider_name, runtime=runtime)
 
 def timestamp_text(value: Any) -> str:
     try:
@@ -1525,237 +1436,6 @@ def probe_dsh_bridge(bridge_url: str = "http://127.0.0.1:8766") -> dict[str, Any
         return {"ok": False, "error": str(exc)}
 
 
-CONFIG_STRING_FIELDS = (
-    "acp_cwd",
-    "adapter",
-    "label",
-    "transport",
-    "surface",
-    "session_binding",
-    "home",
-    "sessions_dir",
-    "workspace_storage",
-    "projects_dir",
-    "sessions_root",
-    "app_name",
-    "session_registry",
-    "db_path",
-    "script",
-    "organization_id",
-    "repo",
-    "api_version",
-    "bin",
-    "endpoint",
-    "auth_ref",
-    "bridge_url",
-    "token_file",
-)
-PUBLIC_BRIDGE_FIELDS = {
-    "acp_cwd",
-    "enabled",
-    "adapter",
-    "label",
-    "transport",
-    "surface",
-    "session_binding",
-    "read_only",
-    "timeout_ms",
-    "retry_count",
-    "model_selection",
-    "home",
-    "sessions_dir",
-    "workspace_storage",
-    "projects_dir",
-    "sessions_root",
-    "app_name",
-    "session_registry",
-    "db_path",
-    "script",
-    "organization_id",
-    "repo",
-    "api_version",
-    "bin",
-    "endpoint",
-    "auth_ref",
-    "bridge_url",
-    "token_file",
-}
-
-
-def public_bridge_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Return only fields safe to expose to the local UI."""
-    entry = {key: value for key, value in config.items() if key in PUBLIC_BRIDGE_FIELDS}
-    endpoint = str(entry.get("endpoint") or "")
-    if endpoint:
-        try:
-            parts = urlsplit(endpoint)
-            safe_netloc = parts.hostname or ""
-            if parts.port:
-                safe_netloc += f":{parts.port}"
-            entry["endpoint"] = urlunsplit((parts.scheme, safe_netloc, parts.path, "", ""))
-        except ValueError:
-            entry["endpoint"] = ""
-    return entry
-
-
-def bridge_timeout_seconds(config: dict[str, Any], default_ms: int = 30000) -> float:
-    try:
-        timeout_ms = int(config.get("timeout_ms") or default_ms)
-    except (TypeError, ValueError):
-        timeout_ms = default_ms
-    return max(1.0, timeout_ms / 1000)
-
-
-def bridge_retry_count(config: dict[str, Any], default: int = 1) -> int:
-    try:
-        retries = int(config.get("retry_count", default))
-    except (TypeError, ValueError):
-        retries = default
-    return min(max(retries, 0), 5)
-
-
-def bridge_token(config: dict[str, Any], default_ref: str = "") -> str:
-    ref = str(config.get("auth_ref", default_ref) or "").strip()
-    if not ref:
-        return ""
-    token = os.environ.get(ref, "").strip()
-    if not token:
-        raise BridgeAuthError(f"缺少环境变量 {ref}；请先配置桥接鉴权。")
-    return token
-
-
-def retry_sleep(attempt: int) -> None:
-    time.sleep(min(0.25 * (2 ** attempt), 2.0))
-
-
-class NoRequestRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str,
-                         headers: Any, newurl: str) -> None:
-        raise RequestError("redirect_rejected", "请求不允许重定向", 502)
-
-
-def request_json_with_retry(
-    url: str,
-    *,
-    method: str = "GET",
-    headers: dict[str, str] | None = None,
-    payload: dict[str, Any] | None = None,
-    timeout_seconds: float = 30,
-    retry_count: int = 1,
-    preserve_http_errors: bool = False,
-    allow_redirects: bool = True,
-) -> dict[str, Any]:
-    """HTTP JSON helper with bounded retries and explicit auth failures."""
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    request_headers = {"Accept": "application/json", **(headers or {})}
-    if body is not None:
-        request_headers["Content-Type"] = "application/json"
-    last_error: Exception | None = None
-    for attempt in range(retry_count + 1):
-        request = Request(url, data=body, method=method, headers=request_headers)
-        try:
-            opener = urlopen if allow_redirects else build_opener(NoRequestRedirect()).open
-            with opener(request, timeout=timeout_seconds) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            if preserve_http_errors:
-                raise
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            if exc.code in {401, 403}:
-                raise BridgeAuthError(f"桥接鉴权失败：HTTP {exc.code} {detail}") from exc
-            if exc.code not in {408, 429, 500, 502, 503, 504}:
-                raise RuntimeError(f"桥接请求失败：HTTP {exc.code} {detail}") from exc
-            last_error = exc
-        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-            last_error = exc
-        if attempt < retry_count:
-            retry_sleep(attempt)
-    raise BridgeUnavailableError(f"桥接暂时不可用：{last_error}") from last_error
-
-
-def classify_cli_failure(prefix: str, detail: str) -> RuntimeError:
-    message = detail.strip()[:800] or "unknown error"
-    if re.search(r"\b(401|403)\b|unauthori[sz]ed|authentication|not logged in|login required", message, re.I):
-        return BridgeAuthError(f"{prefix}鉴权失败：{message}")
-    return RuntimeError(f"{prefix}失败：{message}")
-
-
-def strict_boolean(value: Any, source: str, field: str) -> bool:
-    if not isinstance(value, bool):
-        raise ValueError(f"bridge {source} {field} must be a boolean")
-    return value
-
-
-def strict_integer(value: Any, source: str, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"bridge {source} {field} must be an integer")
-    return value
-
-
-def sanitize_model_selection(value: Any, source: str) -> ModelSelectionConfig:
-    if not isinstance(value, dict):
-        raise ValueError(f"bridge {source} model_selection must be an object")
-    mode = value.get("mode", "bridge_default")
-    if mode not in {"bridge_default", "explicit"}:
-        raise ValueError(
-            f"bridge {source} model_selection.mode must be bridge_default or explicit"
-        )
-    model_id = value.get("model_id", "")
-    if not isinstance(model_id, str):
-        raise ValueError(f"bridge {source} model_selection.model_id must be a string")
-    model_id = model_id.strip()
-    if mode == "explicit" and not model_id:
-        raise ValueError(f"bridge {source} model_selection.model_id is required")
-    return {
-        "mode": mode,
-        "model_id": model_id if mode == "explicit" else "",
-    }
-
-
-def configured_model_selection(
-    config: dict[str, Any],
-    source: str,
-) -> ModelSelectionConfig:
-    if "model_selection" not in config:
-        return dict(DEFAULT_MODEL_SELECTION)
-    return sanitize_model_selection(config.get("model_selection"), source)
-
-
-def validate_model_selection(source: str, bridge: SessionBridge) -> ModelSelectionConfig:
-    selection = configured_model_selection(bridge.config, source)
-    capability = bridge.capabilities().get("model_selection")
-    if not isinstance(capability, dict):
-        raise ValueError(f"bridge {source} does not declare model_selection capability")
-    mode = capability.get("mode")
-    if mode not in {"dynamic", "fixed", "unsupported"}:
-        raise ValueError(f"bridge {source} model_selection capability is invalid")
-    if selection["mode"] == "explicit":
-        if mode != "dynamic":
-            raise ValueError(f"bridge {source} does not support model override")
-        if not capability.get("allow_custom", False):
-            allowed = {
-                str(option.get("id", ""))
-                for option in capability.get("options", [])
-                if isinstance(option, dict)
-            }
-            if selection["model_id"] not in allowed:
-                raise ValueError(f"bridge {source} does not allow model {selection['model_id']}")
-    return selection
-
-
-def model_plan_for_send(bridge: SessionBridge, source: str) -> tuple[str | None, str]:
-    selection = validate_model_selection(source, bridge)
-    capability = bridge.capabilities()["model_selection"]
-    if selection["mode"] == "explicit":
-        model_id = selection["model_id"]
-        return model_id, model_id
-    effective = (
-        str(capability.get("default_model_id") or "")
-        or str(capability.get("fixed_model_id") or "")
-    )
-    return None, effective
-
-
 def verified_session_model(bridge: SessionBridge, session_id: str) -> dict[str, str]:
     """Return only model evidence exposed by the selected session transcript."""
     if not session_id:
@@ -1769,44 +1449,6 @@ def verified_session_model(bridge: SessionBridge, session_id: str) -> dict[str, 
         packet.get("model_source", ""),
         packet.get("model_timestamp", ""),
     )
-
-
-def _sanitize_bridges(value: Any) -> dict[str, dict[str, Any]]:
-    """Validate a client-supplied bridges mapping; empty strings mean 'use default'."""
-    if not isinstance(value, dict):
-        raise ValueError("bridges must be an object")
-    cleaned: dict[str, dict[str, Any]] = {}
-    for source, bridge in value.items():
-        if not isinstance(source, str) or not source.strip():
-            raise ValueError("bridge source names must be non-empty strings")
-        if not isinstance(bridge, dict):
-            raise ValueError(f"bridge {source} must be an object")
-        entry: dict[str, Any] = {
-            "enabled": strict_boolean(bridge.get("enabled", True), source, "enabled")
-        }
-        for field in CONFIG_STRING_FIELDS:
-            if field not in bridge:
-                continue
-            text = str(bridge.get(field, "")).strip()
-            if text or field == "auth_ref":
-                entry[field] = text
-        if "read_only" in bridge:
-            entry["read_only"] = strict_boolean(bridge.get("read_only"), source, "read_only")
-        if "model_selection" in bridge:
-            entry["model_selection"] = sanitize_model_selection(
-                bridge.get("model_selection"),
-                source,
-            )
-        if "timeout_ms" in bridge:
-            timeout_ms = strict_integer(bridge.get("timeout_ms"), source, "timeout_ms")
-            if timeout_ms > 0:
-                entry["timeout_ms"] = timeout_ms
-        if "retry_count" in bridge:
-            retry_count = strict_integer(bridge.get("retry_count"), source, "retry_count")
-            if retry_count >= 0:
-                entry["retry_count"] = retry_count
-        cleaned[source.strip()] = entry
-    return cleaned
 
 
 def save_sidecar_config(
@@ -5034,22 +4676,6 @@ def ensure_agent_prompt_result(text: str, mode: str) -> str:
     return text.strip()
 
 
-def parse_response_text(data: dict[str, Any]) -> str:
-    direct = data.get("output_text")
-    if isinstance(direct, str) and direct.strip():
-        return direct.strip()
-    chunks: list[str] = []
-    for item in data.get("output", []):
-        if not isinstance(item, dict):
-            continue
-        for content in item.get("content", []):
-            if isinstance(content, dict) and content.get("type") == "output_text":
-                text = content.get("text")
-                if isinstance(text, str) and text.strip():
-                    chunks.append(text.strip())
-    return "\n".join(chunks).strip()
-
-
 def requested_polish_model(body: dict[str, Any]) -> tuple[str, str]:
     provider = str(body.get("polish_provider", "")).strip()
     model_id = str(body.get("polish_model", "")).strip()
@@ -5059,43 +4685,9 @@ def requested_polish_model(body: dict[str, Any]) -> tuple[str, str]:
 
 
 def call_model(prompt: str, provider_name: str = "", model_id: str = "") -> str:
+    """Compatibility wrapper; callers may still patch runtime resolution here."""
     runtime = load_runtime_config(provider_name=provider_name, model_id=model_id)
-    if not runtime["token"]:
-        raise RuntimeError("No bearer token is available for the local model proxy.")
-    payload = json.dumps(
-        {
-            "model": runtime["model"],
-            "input": prompt,
-            "max_output_tokens": (
-                8_000 if "PLAN_ANALYSIS_CONTRACT_V1" in prompt
-                else 2_800 if DRAFT_ANALYSIS_CONTRACT_VERSION in prompt
-                else MAX_OUTPUT_TOKENS
-            ),
-            "store": False,
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    request = Request(
-        f"{runtime['base_url']}/responses",
-        data=payload,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {runtime['token']}",
-        },
-    )
-    try:
-        with build_opener(NoRequestRedirect()).open(request, timeout=90) as response:
-            data = json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:800]
-        raise RuntimeError(f"Model proxy returned HTTP {exc.code}: {detail}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"Model proxy is unavailable: {exc.reason}") from exc
-    text = parse_response_text(data)
-    if not text:
-        raise RuntimeError("The model returned an empty response.")
-    return text
+    return MODEL_SERVICE.call_model(prompt, provider_name, model_id, runtime=runtime)
 
 
 def parse_queue_output(output: str) -> str:
@@ -6333,7 +5925,22 @@ def send_workbuddy_prompt(config: dict[str, Any], session_id: str, message: str)
     }
 
 
-class PromptSidecarHandler(BaseHTTPRequestHandler):
+def settings_routes() -> SettingsRoutes:
+    """Compose settings operations here; route tests construct their own services."""
+    return SettingsRoutes(SettingsServices(
+        public_bridges=public_bridge_configs,
+        save_bridges=save_sidecar_config,
+        resolve_user=resolve_prompt_user,
+        export_prompt=export_prompt_settings,
+        prompt_config=prompt_config_payload,
+        save_prompt=save_prompt_settings,
+        import_prompt=import_prompt_settings,
+        preview_prompt=prompt_preview_payload,
+    ))
+
+
+class PromptSidecarHandler(LocalHttpHandler):
+    policy = HttpPolicy(lambda: APP_ROOT, lambda: panel_allowed_origins())
     server_version = f"PromptSidecar/{APP_VERSION}"
 
     def do_GET(self) -> None:
@@ -6523,37 +6130,11 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
                 return
             self.respond_json({"ok": True, "source": source, **catalog})
             return
-        if parsed.path == "/api/config":
-            self.respond_json({
-                "ok": True,
-                "bridges": public_bridge_configs(),
-            })
-            return
-        if parsed.path in {"/api/prompt-config", "/api/prompt-config/export"}:
-            query = parse_qs(parsed.query)
-            try:
-                user = resolve_prompt_user(self.headers, query)
-            except ValueError as exc:
-                self.respond_json(
-                    {"ok": False, "error": str(exc), "error_code": "invalid_prompt_user"},
-                    status=HTTPStatus.BAD_REQUEST,
-                )
-                return
-            try:
-                if parsed.path == "/api/prompt-config/export":
-                    document = export_prompt_settings(user)
-                    self.respond_json(
-                        {"ok": True, "user_id": user, "document": document}
-                    )
-                    return
-                payload = prompt_config_payload(user)
-            except (OSError, ValueError, RuntimeError) as exc:
-                self.respond_json(
-                    {"ok": False, "error": str(exc), "error_code": "prompt_config_unavailable"},
-                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-                return
-            self.respond_json({"ok": True, **payload})
+        if parsed.path in SettingsRoutes.get_paths:
+            status, payload = settings_routes().get(
+                parsed.path, self.headers, parse_qs(parsed.query),
+            )
+            self.respond_json(payload, status)
             return
         self.serve_static(parsed.path)
 
@@ -6593,31 +6174,6 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
                 status=503,
             )
 
-    def do_OPTIONS(self) -> None:
-        if not urlparse(self.path).path.startswith("/api/"):
-            self.respond_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
-            return
-        try:
-            self.require_local_request()
-        except RequestError as exc:
-            self.respond_json(
-                {"ok": False, "error": str(exc), "error_code": exc.code}, exc.status
-            )
-            return
-        origin = self.headers.get("Origin", "")
-        self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Access-Control-Allow-Origin", origin)
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            self.headers.get("Access-Control-Request-Headers", "Content-Type"),
-        )
-        if self.headers.get("Access-Control-Request-Private-Network") == "true":
-            self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Max-Age", "600")
-        self.send_header("Vary", "Origin")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
@@ -6779,27 +6335,9 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
                 else:
                     self.respond_json({"ok": True, **preview})
                 return
-            if path == "/api/config":
-                save_sidecar_config(body.get("bridges"))
-                self.respond_json({
-                    "ok": True,
-                    "bridges": public_bridge_configs(),
-                })
-                return
-            if path == "/api/prompt-config":
-                self.respond_json(
-                    {"ok": True, **save_prompt_settings(body, prompt_user)}
-                )
-                return
-            if path == "/api/prompt-config/import":
-                self.respond_json(
-                    {"ok": True, **import_prompt_settings(body, prompt_user)}
-                )
-                return
-            if path == "/api/prompt-preview":
-                self.respond_json(
-                    {"ok": True, **prompt_preview_payload(body, prompt_user)}
-                )
+            if path in SettingsRoutes.post_paths:
+                status, payload = settings_routes().post(path, body, prompt_user)
+                self.respond_json(payload, status)
                 return
             if path == "/api/next-step/plan":
                 source = str(body.get("source") or "codex").strip()
@@ -7125,108 +6663,6 @@ class PromptSidecarHandler(BaseHTTPRequestHandler):
             if path == "/api/polish":
                 response.update(polish_meta or polish_request_metadata(body, self.headers))
             self.respond_json(response, status=status)
-
-    def require_local_request(self) -> None:
-        try:
-            peer = ipaddress.ip_address(self.client_address[0])
-            if not peer.is_loopback:
-                raise ValueError("non-loopback peer")
-            host = urlsplit(f"http://{self.headers.get('Host', '')}")
-            if host.hostname not in {"127.0.0.1", "localhost", "::1"}:
-                raise ValueError("invalid host")
-            origin = self.headers.get("Origin")
-            if origin:
-                parsed = urlsplit(origin)
-                normalized = _normalized_origin(origin)
-                loopback = parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-                same_origin = loopback and parsed.netloc == host.netloc
-                hosted_origin = normalized in panel_allowed_origins()
-                if not same_origin and not hosted_origin:
-                    raise ValueError("invalid origin")
-        except ValueError as exc:
-            raise RequestError("local_request_required", "仅允许同源本机请求", 403) from exc
-
-    def is_hosted_origin(self) -> bool:
-        origin = self.headers.get("Origin", "")
-        host = self.headers.get("Host", "")
-        if not origin:
-            return False
-        try:
-            return (
-                urlsplit(origin).netloc != host
-                and _normalized_origin(origin) in panel_allowed_origins()
-            )
-        except ValueError:
-            return False
-
-    def require_project_origin(self) -> None:
-        """Project file access is limited to the connector's own local UI/clients."""
-        origin = self.headers.get("Origin")
-        host = self.headers.get("Host", "")
-        fetch_site = self.headers.get("Sec-Fetch-Site")
-        if (origin and urlsplit(origin).netloc != host) or fetch_site not in (None, "same-origin"):
-            raise RequestError("project_local_only", "请在本机 Sidecar 页面使用项目空间", 403)
-
-    def serve_static(self, path: str) -> None:
-        relative = "index.html" if path in {"", "/"} else path.lstrip("/")
-        ui_assets = {"index.html", "app.js", "theme.js", "styles.css", "favicon.svg", "prompt-flow.svg"}
-        if relative not in ui_assets:
-            self.respond_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
-            return
-        web_root = APP_ROOT / "frontend"
-        target = (web_root / relative).resolve()
-        if target != web_root / relative:
-            self.respond_json({"error": "Invalid path"}, status=HTTPStatus.NOT_FOUND)
-            return
-        if not target.is_file():
-            self.respond_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
-            return
-        types = {
-            ".html": "text/html; charset=utf-8",
-            ".css": "text/css; charset=utf-8",
-            ".js": "application/javascript; charset=utf-8",
-            ".svg": "image/svg+xml",
-        }
-        body = target.read_bytes()
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", types.get(target.suffix, "application/octet-stream"))
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    def respond_json(self, data: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        try:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            origin = _normalized_origin(self.headers.get("Origin", ""))
-            if origin and self._request_origin_is_allowed(origin):
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Vary", "Origin")
-            self.end_headers()
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    def _request_origin_is_allowed(self, origin: str) -> bool:
-        parsed = urlsplit(origin)
-        host = urlsplit(f"http://{self.headers.get('Host', '')}")
-        loopback = parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-        return (loopback and parsed.netloc == host.netloc) or origin in panel_allowed_origins()
-
-    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
-        safe_path = request_path_without_query(self.path)
-        requestline = f"{self.command} {safe_path} {self.request_version}"
-        self.log_message('"%s" %s %s', requestline, str(code), str(size))
-
-    def log_message(self, format: str, *args: Any) -> None:
-        print(f"[prompt-sidecar] {self.address_string()} {format % args}")
 
 
 def ensure_config_file() -> None:

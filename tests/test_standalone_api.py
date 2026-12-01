@@ -108,6 +108,20 @@ class StandaloneApiTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_frontend_modules_are_served_with_explicit_javascript_paths(self) -> None:
+        connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=5)
+        try:
+            for name in ("session_model", "settings_model", "plan_model"):
+                with self.subTest(name=name):
+                    connection.request("GET", f"/modules/{name}.js")
+                    response = connection.getresponse()
+                    content = response.read().decode("utf-8")
+                    self.assertEqual(response.status, 200)
+                    self.assertIn("application/javascript", response.getheader("Content-Type"))
+                    self.assertIn("PromptSidecar", content)
+        finally:
+            connection.close()
+
     def test_install_status_reports_managed_marker(self) -> None:
         state_path = self.config_path.parent / "install-state.json"
         state_path.write_text(json.dumps({

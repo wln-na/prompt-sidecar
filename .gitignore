@@ -10,6 +10,7 @@ launch-agent.plist
 .env.*
 *.token
 .DS_Store
+.local/
 
 # Private signing keys and package-manager credentials.
 *.pem
