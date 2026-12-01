@@ -43,6 +43,60 @@ function groupIsRunning(pid) {
 }
 
 /**
+ * Return live PIDs in a process group, or null when ps cannot be inspected.
+ * @param {number} pid
+ * @returns {number[] | null}
+ */
+function processGroupPids(pid) {
+    try {
+        const rows = execFileSync("/bin/ps", ["-A", "-o", "pid=,pgid=,stat="], {
+            encoding: "utf8",
+            timeout: 1000,
+            maxBuffer: 8 * 1024 * 1024,
+            stdio: ["ignore", "pipe", "ignore"],
+        });
+        return rows.split("\n").flatMap((row) => {
+            const [childPid, group, state] = row.trim().split(/\s+/);
+            if (Number(group) !== pid || !state || state.startsWith("Z")) return [];
+            const numericPid = Number(childPid);
+            return Number.isInteger(numericPid) && numericPid > 0 ? [numericPid] : [];
+        });
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Prefer the process group signal, but fall back to individual live PIDs when
+ * macOS reports EPERM for a group that still contains the wrapper's descendants.
+ * @param {number} pid
+ * @param {NodeJS.Signals} signal
+ * @returns {void}
+ */
+function signalProcessGroup(pid, signal) {
+    try {
+        process.kill(-pid, signal);
+        return;
+    } catch (error) {
+        if (error.code !== "EPERM" && error.code !== "ESRCH") throw error;
+        const pids = processGroupPids(pid);
+        if (pids === null) {
+            if (error.code === "ESRCH") return;
+            throw error;
+        }
+        let lastError;
+        for (const childPid of pids) {
+            try {
+                process.kill(childPid, signal);
+            } catch (childError) {
+                if (childError.code !== "ESRCH") lastError = childError;
+            }
+        }
+        if (lastError) throw lastError;
+    }
+}
+
+/**
  * @param {NodeJS.Signals} signal
  * @returns {number}
  */
@@ -99,7 +153,7 @@ export async function runWithTemp(command, args = [], {
         }
         try {
             if (isPosix) {
-                process.kill(-child.pid, signal);
+                signalProcessGroup(child.pid, signal);
             } else {
                 child.kill(signal);
             }
