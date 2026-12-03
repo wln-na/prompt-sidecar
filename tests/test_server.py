@@ -9,8 +9,9 @@ import sys
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import call, patch
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 import server
@@ -2275,6 +2276,8 @@ class SidecarConfigEndpointTests(unittest.TestCase):
         self.assertEqual(result["delivery"], "queued")
         self.assertIn("could not resume", result["resume_warning"])
 
+    @patch("server.CODEX_BIN", "codex-test")
+    @patch("server.codex_native_read_only_available", Mock(return_value=True))
     def test_codex_bridge_advertises_and_uses_native_read_only_turns(self) -> None:
         bridge = server.CodexBridge({"read_only": False, "transport": "auto"})
         self.assertTrue(bridge.capabilities()["read_only_execution"])
@@ -2304,11 +2307,13 @@ class SidecarConfigEndpointTests(unittest.TestCase):
         with self.assertRaisesRegex(server.BridgeUnavailableError, "native Worker"):
             bridge.send_worker(bridge_request("codex", "thread-1", "Worker 任务"))
 
+    @patch("server.CODEX_BIN", "codex-test")
     def test_codex_native_read_only_capability_requires_websocket_transport(self) -> None:
         bridge = server.CodexBridge({"read_only": False, "transport": "auto"})
         with patch("server.codex_native_read_only_available", return_value=False):
             self.assertFalse(bridge.capabilities()["read_only_execution"])
 
+    @patch("server.CODEX_BIN", "codex-test")
     def test_codex_read_only_sender_uses_native_turn_start(self) -> None:
         class FakeClient:
             instance = None
@@ -2380,6 +2385,7 @@ class SidecarConfigEndpointTests(unittest.TestCase):
             result["client_user_message_id"], client.turn["client_user_message_id"],
         )
 
+    @patch("server.CODEX_BIN", "codex-test")
     def test_codex_worker_bridge_resumes_and_starts_auto_review_turn(self) -> None:
         bridge = server.CodexBridge({"read_only": False, "transport": "auto"})
         with patch("server.codex_native_read_only_available", return_value=True), patch(
@@ -3155,7 +3161,10 @@ class SidecarConfigEndpointTests(unittest.TestCase):
             binary="codex-test",
             daemon_socket=Path("/tmp/codex-control.sock"),
         )
-        with patch("websockets.sync.client.unix_connect", return_value=websocket) as connect:
+        connect = Mock(return_value=websocket)
+        with patch.dict(sys.modules, {
+            "websockets.sync.client": SimpleNamespace(unix_connect=connect),
+        }):
             with client:
                 result = client.request("thread/list", {"limit": 1})
 
