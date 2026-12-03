@@ -63,9 +63,9 @@ class OrchestratorPolicyTests(unittest.TestCase):
         self.assertEqual(absolute.risk_level, RiskLevel.L2)
         self.assertTrue(absolute.requires_approval)
 
-    def test_publish_merge_push_delete_and_sensitive_paths_require_l3(self) -> None:
+    def test_publish_rewrite_merge_push_delete_and_sensitive_paths_require_l3(self) -> None:
         engine = PolicyEngine()
-        for action in ["publish", "merge", "push", "delete"]:
+        for action in ["publish", "rewrite", "merge", "push", "delete"]:
             with self.subTest(action=action):
                 decision = engine.decide(
                     run(), {}, item(actions=[action], write_paths=["README.md"]),
@@ -78,6 +78,20 @@ class OrchestratorPolicyTests(unittest.TestCase):
         )
         self.assertEqual(sensitive.risk_level, RiskLevel.L3)
         self.assertTrue(sensitive.requires_approval)
+
+    def test_explicit_item_approval_allows_previously_blocked_high_risk_action(self) -> None:
+        decision = PolicyEngine().decide(
+            run(), {},
+            item(
+                actions=["rewrite", "push"],
+                requires_approval=True,
+                approval_status="approved",
+            ),
+        )
+
+        self.assertEqual(decision.risk_level, RiskLevel.L3)
+        self.assertTrue(decision.allowed)
+        self.assertFalse(decision.requires_approval)
 
     def test_worker_reported_risk_cannot_lower_derived_risk(self) -> None:
         decision = PolicyEngine().decide(

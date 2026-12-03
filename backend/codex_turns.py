@@ -69,6 +69,8 @@ class _Turn:
     final_source: str = ""
     end_kind: str = ""
     status: str = "in_progress"
+    saw_user_item: bool = False
+    completion_ok: bool = False
 
     def add_request(self, text: str, source: str) -> None:
         self.last_request_source = source
@@ -85,13 +87,19 @@ class _Turn:
 
     def finish(self, kind: str, payload: dict) -> None:
         reported = payload.get("last_agent_message")
+        if (isinstance(reported, str) and reported.strip() and not self.final
+                and self.last_request_source == "item_completed.UserMessage"):
+            self.final = reported
+            self.final_source = "task_complete.last_agent_message"
         corroborated = reported == self.final or (
             reported is None and self.final_source == "item_completed.AgentMessage.final_answer"
         )
         self.end_kind = kind
         self.status = "insufficient_context"
-        if (self.last_request_source and self.final.strip() and corroborated
-                and payload.get("error") is None):
+        self.completion_ok = bool(
+            self.final.strip() and corroborated and payload.get("error") is None
+        )
+        if self.last_request_source and self.completion_ok:
             self.status = "ready"
 
     def anchor(self) -> dict[str, Any] | None:
@@ -216,6 +224,8 @@ class _Rollout:
         kind = item.get("type")
         turn = self.latest
         if kind == "UserMessage":
+            if turn is not None and turn_id == turn.turn_id:
+                turn.saw_user_item = True
             if turn is None or turn_id != turn.turn_id:
                 if turn_id not in self.seen_turns:
                     if turn is not None and turn.status == "in_progress":
@@ -256,6 +266,7 @@ class _Rollout:
                 or turn_id not in (None, turn.turn_id)):
             return
         if source == "user_message":
+            turn.saw_user_item = True
             text = payload.get("message")
             if turn.status == "in_progress":
                 if _human_text(text):
@@ -285,18 +296,42 @@ class _Rollout:
         turn.add_request(text, source)
         self.mark("user", turn.turn_id, text)
 
+    def _auto_continuation_anchor(self, latest: _Turn) -> tuple[dict, _Turn] | None:
+        if (latest.status != "insufficient_context" or latest.saw_user_item
+                or not latest.completion_ok):
+            return None
+        previous = next((
+            turn for turn in reversed(tuple(self.turns)[:-1])
+            if turn.status == "ready" and turn.requests
+        ), None)
+        if previous is None:
+            return None
+        anchor = previous.anchor()
+        anchor.update(
+            turn_id=latest.turn_id,
+            final_result=latest.final[:_TEXT_LIMIT],
+            evidence=[*anchor["evidence"], "automatic_continuation"],
+        )
+        return anchor, previous
+
     def packet(self) -> dict:
         latest = self.latest
+        fallback = self._auto_continuation_anchor(latest) if latest else None
+        anchor = fallback[0] if fallback else (latest.anchor() if latest else None)
+        status = "ready" if fallback else (latest.status if latest else "insufficient_context")
+        excluded_turn_ids = {latest.turn_id} if latest else set()
+        if fallback:
+            excluded_turn_ids.add(fallback[1].turn_id)
         history = deque(maxlen=_HISTORY_LIMIT)
         for turn in self.turns:
-            if turn is not latest and (anchor := turn.anchor()) is not None:
+            if turn.turn_id not in excluded_turn_ids and (item := turn.anchor()) is not None:
                 history.append({
-                    key: anchor[key] for key in ("turn_id", "user_request", "final_result")
+                    key: item[key] for key in ("turn_id", "user_request", "final_result")
                 })
         return {
-            "status": latest.status if latest else "insufficient_context",
+            "status": status,
             "revision": self.revision.hexdigest(),
-            "anchor": latest.anchor() if latest else None,
+            "anchor": anchor,
             "history": list(history),
             "turns": [turn.observation() for turn in self.turns],
             "latest_turn_id": latest.turn_id if latest else None,

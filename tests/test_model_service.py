@@ -9,6 +9,7 @@ import tempfile
 import tomllib
 import unittest
 from collections.abc import Mapping
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -24,6 +25,7 @@ from model_service import (
     DEFAULT_OPENAI_BASE_URL,
     DEFAULT_POLISH_MODEL,
     DEFAULT_POLISH_PROVIDER,
+    MODEL_STREAM_IDLE_TIMEOUT_SECONDS,
     ModelService,
     NoRequestRedirect,
     load_codex_config,
@@ -44,8 +46,12 @@ def fixture_config(name: str = "fixture") -> dict[str, Any]:
 
 
 class FakeOpener:
-    def __init__(self, payload: bytes = b'{"output_text": "fixture response"}') -> None:
+    def __init__(
+        self, payload: bytes = b'{"output_text": "fixture response"}',
+        content_type: str = "application/json",
+    ) -> None:
         self.payload = payload
+        self.content_type = content_type
         self.error: Exception | None = None
         self.calls: list[tuple[Request, float]] = []
         self.handlers: list[HTTPRedirectHandler] = []
@@ -58,7 +64,10 @@ class FakeOpener:
         self.calls.append((request, timeout))
         if self.error is not None:
             raise self.error
-        return io.BytesIO(self.payload)
+        response = io.BytesIO(self.payload)
+        response.headers = Message()  # type: ignore[attr-defined]
+        response.headers["Content-Type"] = self.content_type
+        return response
 
 
 class ModelServiceTests(unittest.TestCase):
@@ -235,12 +244,13 @@ class ModelServiceTests(unittest.TestCase):
                 request, timeout = self.opener.calls[-1]
                 self.assertEqual(json.loads(request.data), {
                     "model": "fixture-model", "input": prompt,
-                    "max_output_tokens": budget, "store": False,
+                    "max_output_tokens": budget, "store": False, "stream": True,
                 })
                 self.assertIn(prompt.encode("utf-8"), request.data)
-                self.assertEqual(timeout, 90)
+                self.assertEqual(timeout, MODEL_STREAM_IDLE_TIMEOUT_SECONDS)
                 self.assertEqual(request.get_method(), "POST")
                 self.assertEqual(request.get_header("Content-type"), "application/json")
+                self.assertEqual(request.get_header("Accept"), "text/event-stream")
                 self.assertIsInstance(self.opener.handlers[-1], NoRequestRedirect)
         self.opener.payload = b'{"models": ["z", "A"]}'
         self.assertEqual(self.service.list_polish_provider_models("fixture"), [
@@ -252,6 +262,76 @@ class ModelServiceTests(unittest.TestCase):
         self.assertEqual(request.get_header("Accept"), "application/json")
         self.assertEqual(timeout, 10)
         self.assertIsInstance(self.opener.handlers[-1], NoRequestRedirect)
+
+    def test_stream_success_parses_deltas_through_completion(self) -> None:
+        self.opener.content_type = "text/event-stream; charset=utf-8"
+        self.opener.payload = b"\n".join((
+            b"event: response.created",
+            b'data: {"type":"response.created"}',
+            b"",
+            b"event: response.output_text.delta",
+            b'data: {"type":"response.output_text.delta","delta":"{\\"polished\\":\\""}',
+            b"",
+            b"event: response.output_text.delta",
+            b'data: {"type":"response.output_text.delta","delta":"ok\\"}"}',
+            b"",
+            b"event: response.completed",
+            b'data: {"type":"response.completed","response":{"status":"completed"}}',
+            b"",
+        ))
+        self.assertEqual(self.service.call_model("prompt"), '{"polished":"ok"}')
+        request, timeout = self.opener.calls[-1]
+        self.assertTrue(json.loads(request.data)["stream"])
+        self.assertEqual(request.get_header("Accept"), "text/event-stream")
+        self.assertEqual(timeout, MODEL_STREAM_IDLE_TIMEOUT_SECONDS)
+
+    def test_stream_failure_and_incomplete_events_raise_sanitized_errors(self) -> None:
+        cases = (
+            (
+                '{"type":"response.failed","response":{"error":{"message":"upstream failed"}}}',
+                "Model stream failed: upstream failed",
+            ),
+            (
+                '{"type":"error","message":"proxy reset"}',
+                "Model stream failed: proxy reset",
+            ),
+            (
+                '{"type":"response.incomplete","response":'
+                '{"incomplete_details":{"reason":"max_output_tokens"}}}',
+                "Model stream incomplete: max_output_tokens",
+            ),
+        )
+        self.opener.content_type = "text/event-stream"
+        for payload, message in cases:
+            with self.subTest(message=message):
+                self.opener.payload = f"data: {payload}\n\n".encode()
+                with self.assertRaises(RuntimeError) as raised:
+                    self.service.call_model("prompt")
+                self.assertEqual(str(raised.exception), message)
+
+    def test_stream_early_eof_requires_completion_event(self) -> None:
+        self.opener.content_type = "text/event-stream"
+        self.opener.payload = (
+            b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'
+        )
+        with self.assertRaises(RuntimeError) as raised:
+            self.service.call_model("prompt")
+        self.assertEqual(
+            str(raised.exception), "Model stream ended before response.completed.",
+        )
+
+    def test_non_stream_json_fallback_and_explicit_non_stream_request(self) -> None:
+        self.assertEqual(self.service.call_model("prompt"), "fixture response")
+        request, timeout = self.opener.calls[-1]
+        self.assertTrue(json.loads(request.data)["stream"])
+        self.assertEqual(request.get_header("Accept"), "text/event-stream")
+        self.assertEqual(timeout, MODEL_STREAM_IDLE_TIMEOUT_SECONDS)
+
+        self.assertEqual(self.service.call_model("prompt", stream=False), "fixture response")
+        request, timeout = self.opener.calls[-1]
+        self.assertNotIn("stream", json.loads(request.data))
+        self.assertEqual(request.get_header("Accept"), "application/json")
+        self.assertEqual(timeout, 90)
 
     def test_missing_credentials_keep_distinct_error_types(self) -> None:
         self.environ.clear()

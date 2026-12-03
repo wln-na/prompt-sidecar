@@ -88,6 +88,13 @@ def build_task_envelope(
         *_strings(task.get("persistent_constraints")),
         *_strings(task.get("constraints")),
     ]))
+    if decision.get("risk_level") == "L0":
+        constraints.append("此事项授权范围为读取和验证，保持项目文件和远端状态不变。")
+    if (run.get("policy") or {}).get("worker_mode") == "shared":
+        constraints.append(
+            "沿用此前事项已核实的上下文。宿主提供原生 subagent 时，可委派相互独立的"
+            "调查或审查工作，由当前 Worker 汇总结果并负责本事项验收。"
+        )
     criteria = _strings(item.get("completion_criteria"))
     criteria_contract = completion_criteria_contract(criteria)
     envelope = {
@@ -104,6 +111,7 @@ def build_task_envelope(
             f"最终结果必须包含事项 ID：{item.get('id') or ''}",
             "最终结果必须是单个 JSON 对象，字段包含 run_id、item_id、status、summary、completion_criteria。",
             "completion_criteria 必须逐项返回 criterion_id、passed、evidence；所有完成条件通过时 status 必须为 completed。",
+            "按完成条件执行必要检查，并在 evidence 写明实际检查和结果或可核对的出处。",
             "不得只返回自然语言总结；无法满足的条件必须标记 passed=false 并说明证据。",
         ],
         "write_paths": [

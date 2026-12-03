@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import subprocess
 import sys
 import tempfile
 import threading
@@ -111,7 +112,7 @@ class StandaloneApiTests(unittest.TestCase):
     def test_frontend_modules_are_served_with_explicit_javascript_paths(self) -> None:
         connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=5)
         try:
-            for name in ("session_model", "settings_model", "plan_model"):
+            for name in ("session_model", "settings_model", "plan_model", "plan_graph"):
                 with self.subTest(name=name):
                     connection.request("GET", f"/modules/{name}.js")
                     response = connection.getresponse()
@@ -256,6 +257,47 @@ class StandaloneApiTests(unittest.TestCase):
                 self.assertEqual(self.request("POST", "/api/send", body)[0], 400)
         self.resolve.assert_not_called()
         self.bridge.send.assert_not_called()
+
+    def test_manual_codex_send_resumes_new_session(self) -> None:
+        bridge = server.CodexBridge({"read_only": False, "home": str(self.config_path.parent)})
+        self.resolve.return_value = bridge
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0,
+            stdout="Queued message fixture-receipt for thread new-session.\n", stderr="",
+        )
+        with patch.object(server, "CODEX_BIN", "codex-test"), \
+                patch.object(server, "query_thread", return_value={"id": "new-session"}), \
+                patch.object(server, "verified_session_model", return_value={}), \
+                patch.object(server, "ensure_codex_app_server_daemon") as daemon, \
+                patch.object(server.subprocess, "run", return_value=completed) as run:
+            status, result = self.request("POST", "/api/send", {
+                "source": "codex", "session_id": "new-session",
+                "message": "Start the task", "mode": "queue",
+            })
+        self.assertEqual(status, 200)
+        self.assertTrue(result["accepted"])
+        self.assertTrue(result["resumed"])
+        self.assertEqual(result["delivery"], "queued")
+        daemon.assert_called_once()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], [
+            "codex-test", "queue", "--thread", "new-session",
+            "--message=Start the task", "--resume",
+        ])
+        self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], str(bridge.home))
+
+    def test_rejected_send_is_not_reported_as_success(self) -> None:
+        self.bridge.send.return_value = {
+            "accepted": False, "delivery": "rejected", "stop_reason": "No queue receipt",
+        }
+        status, result = self.request("POST", "/api/send", {
+            "source": "codex", "session_id": "session-one",
+            "message": "Continue the task", "mode": "queue",
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["queued"])
+        self.assertEqual(result["error"], "No queue receipt")
 
     def test_next_step_uses_session_evidence_and_never_sends(self) -> None:
         analysis = {

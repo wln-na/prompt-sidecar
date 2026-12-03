@@ -154,6 +154,7 @@ class LocalHttpHandler(BaseHTTPRequestHandler):
             "modules/session_model.js",
             "modules/settings_model.js",
             "modules/plan_model.js",
+            "modules/plan_graph.js",
         }
         if relative not in ui_assets:
             self.respond_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)

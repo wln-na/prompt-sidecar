@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import base64
 import json
 import os
@@ -105,8 +106,11 @@ from prompt_profiles import (
 )
 from prompt_templates import BUILTIN_MODE_TEMPLATES, BUILTIN_STYLE_TEMPLATES
 from turn_continuation import NextStepError, TurnContinuation
+from continuation_plan import active_task
+from plan_graph import build_plan_graph
 from orchestrator_service import OrchestratorService
-from orchestrator_store import OrchestratorStore, StateConflict
+from orchestrator_store import NON_TERMINAL_RUN_STATUSES, OrchestratorStore, StateConflict
+from stage_planning import build_stage_plan_prompt, normalize_stage_plan
 from worktree_manager import WorktreeError
 from continuation_store import ContinuationStore
 from bridges.contracts import TurnSnapshot, empty_turn_snapshot
@@ -135,6 +139,7 @@ ALLOWED_SEND_MODES = {"queue", "steer"}
 CONTINUATION_STATUSES = {
     "ready",
     "in_progress",
+    "stage_ready",
     "blocked",
     "needs_user_decision",
     "completed",
@@ -1490,6 +1495,30 @@ def resolve_bridge(source: str | None = None) -> "SessionBridge":
     return bridge
 
 
+def active_orchestrator_run_for_session(
+    bridge: "SessionBridge", session_id: str, user_id: str,
+) -> dict | None:
+    statuses = tuple(sorted(NON_TERMINAL_RUN_STATUSES))
+    if ORCHESTRATOR_SERVICE is None:
+        return None
+    try:
+        scope = tuple(bridge.turn_scope())
+        store = ORCHESTRATOR_SERVICE.store
+        for run in store.list_runs(statuses):
+            if (tuple(run.get("scope", [])) == scope
+                    and run.get("session_id") == session_id
+                    and run.get("user_id") == user_id):
+                return run
+    except (AttributeError, TypeError):
+        # Tests and partially constructed hosts may not expose a real service.
+        return None
+    except Exception as exc:
+        # If ownership cannot be determined, reject the manual path instead of silently
+        # allowing it to race an active orchestrator run.
+        raise RuntimeError("无法确认自动调度运行归属，请稍后重试。") from exc
+    return None
+
+
 def get_orchestrator_service() -> OrchestratorService:
     global ORCHESTRATOR_SERVICE
     if ORCHESTRATOR_SERVICE is None:
@@ -1498,8 +1527,17 @@ def get_orchestrator_service() -> OrchestratorService:
             TURN_CONTINUATION.plans,
             resolve_bridge,
             worktree_root=APP_ROOT / ".local" / "orchestrator" / "worktrees",
+            stage_planner=generate_orchestrator_stage_plan,
         )
     return ORCHESTRATOR_SERVICE
+
+
+def codex_native_read_only_available() -> bool:
+    try:
+        from websockets.sync.client import unix_connect
+    except ImportError:
+        return False
+    return callable(unix_connect)
 
 
 class CodexBridge(SessionBridge):
@@ -1516,6 +1554,9 @@ class CodexBridge(SessionBridge):
 
     def capabilities(self) -> BridgeCapabilities:
         can_send = bool(CODEX_BIN) and not bool(self.config.get("read_only", False))
+        can_execute_native = (
+            can_send and self.transport != "legacy" and codex_native_read_only_available()
+        )
         return {
             "list_sessions": True,
             "read_context": True,
@@ -1532,6 +1573,8 @@ class CodexBridge(SessionBridge):
                 "supported": can_send,
                 "model_discovery": True,
             },
+            "read_only_execution": can_execute_native,
+            "worker_execution": can_execute_native,
         }
 
     def health(self) -> BridgeHealth:
@@ -1541,7 +1584,10 @@ class CodexBridge(SessionBridge):
                 "status": "unavailable",
                 "message": "Codex executable not found.",
             }
-        mode = "App Server list/read + CLI queue" if self.transport != "legacy" else "CLI legacy"
+        mode = (
+            "App Server list/read + CLI queue + native Worker turns"
+            if self.transport != "legacy" else "CLI legacy"
+        )
         return {"available": True, "status": "ready", "message": mode}
 
     def list_sessions(self, limit: int = 50) -> list[SessionRecord]:
@@ -1624,6 +1670,23 @@ class CodexBridge(SessionBridge):
             title=title,
         )
 
+    def create_read_only_session(
+        self,
+        model_id: str = "",
+        cwd: str = "",
+        title: str = "",
+    ) -> dict[str, Any]:
+        if self.transport == "legacy":
+            raise BridgeUnavailableError("Codex legacy transport cannot create a read-only session")
+        return create_codex_session(
+            model_id=model_id,
+            cwd=cwd,
+            timeout_ms=int(self.config.get("timeout_ms") or 30000),
+            codex_home=self.home,
+            title=title,
+            read_only=True,
+        )
+
     def send(self, request: BridgeSendRequest) -> SendResult:
         session_id = request["session_id"]
         message = request["message"]
@@ -1641,7 +1704,8 @@ class CodexBridge(SessionBridge):
             db_path=self.home / "state_5.sqlite",
             codex_home=self.home,
             timeout_ms=int(self.config.get("timeout_ms") or 30000),
-            resume=bool(request.get("resume")),
+            # A newly persisted thread has no running consumer until it is resumed.
+            resume=bool(request.get("resume", True)),
         )
         result["effective_model"] = "current-thread"
         result["accepted"] = bool(result.get("queue_id"))
@@ -1649,6 +1713,42 @@ class CodexBridge(SessionBridge):
         result["delivery"] = "queued" if result["accepted"] else "rejected"
         if not result["accepted"]:
             result["stop_reason"] = "Codex queue returned no queue ID."
+        return result
+
+    def send_read_only(self, request: BridgeSendRequest) -> SendResult:
+        if self.config.get("read_only"):
+            raise ValueError("当前 Codex 桥为只读模式。")
+        if self.transport == "legacy":
+            raise BridgeUnavailableError(
+                "Codex legacy transport cannot enforce read-only execution"
+            )
+        if request["mode"] != "queue":
+            raise ValueError("Codex native read-only execution only supports queue mode.")
+        result = send_codex_read_only_message(
+            request["session_id"],
+            request["message"],
+            model_id=request.get("model_id") or "",
+            db_path=self.home / "state_5.sqlite",
+            codex_home=self.home,
+            timeout_ms=int(self.config.get("timeout_ms") or 30000),
+        )
+        result["mode"] = "app-server"
+        return result
+
+    def send_worker(self, request: BridgeSendRequest) -> SendResult:
+        if self.capabilities().get("worker_execution") is not True:
+            raise BridgeUnavailableError("Codex bridge cannot provide native Worker execution")
+        if request["mode"] != "queue":
+            raise ValueError("Codex Worker execution only supports queue mode.")
+        result = send_codex_worker_message(
+            request["session_id"],
+            request["message"],
+            model_id=request.get("model_id") or "",
+            db_path=self.home / "state_5.sqlite",
+            codex_home=self.home,
+            timeout_ms=int(self.config.get("timeout_ms") or 30000),
+        )
+        result["mode"] = "app-server"
         return result
 
 
@@ -4686,6 +4786,20 @@ def call_model(prompt: str, provider_name: str = "", model_id: str = "") -> str:
     return MODEL_SERVICE.call_model(prompt, provider_name, model_id, runtime=runtime)
 
 
+def generate_orchestrator_stage_plan(run: dict, task: dict, gate: dict) -> dict:
+    """Generate one bounded next-stage draft without dispatching anything."""
+    policy = (run.get("policy") or {}).get("stage_planning") or {}
+    provider = str(policy.get("provider") or "").strip()
+    model_id = str(policy.get("model_id") or "").strip()
+    prompt = build_stage_plan_prompt(task, gate)
+    raw = call_model(prompt, provider_name=provider, model_id=model_id)
+    result = normalize_stage_plan(parse_json_object(raw), task, gate)
+    if not result["ok"]:
+        errors = "; ".join(issue["message"] for issue in result["errors"])
+        raise ValueError(errors or "阶段规划结果未通过校验")
+    return result["plan"]
+
+
 def parse_queue_output(output: str) -> str:
     match = re.search(r"Queued message\s+(\S+)\s+for thread", output)
     return match.group(1) if match else ""
@@ -4763,6 +4877,93 @@ def ensure_codex_app_server_daemon(
     return {"stdout": stdout, "stderr": stderr}
 
 
+def codex_app_server_socket(codex_home: Path | None = None) -> Path:
+    home = codex_home or CODEX_HOME
+    return home / "app-server-control" / "app-server-control.sock"
+
+
+def _native_turn_client_id(turn: Any) -> str:
+    items = turn.get("items") if isinstance(turn, dict) else None
+    if not isinstance(items, list):
+        return ""
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") != "userMessage":
+            continue
+        value = item.get("clientId") or item.get("client_id")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def send_codex_worker_message(
+    session_id: str,
+    message: str,
+    *,
+    model_id: str = "",
+    db_path: Path | None = None,
+    codex_home: Path | None = None,
+    timeout_ms: int = 30000,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    """Start a Worker turn with an explicit app-server sandbox policy."""
+    if not CODEX_BIN:
+        raise RuntimeError("Codex executable not found. Set CODEX_BIN or add codex to PATH.")
+    if query_thread(session_id, db_path=db_path) is None:
+        raise ValueError("Session not found.")
+    ensure_codex_app_server_daemon(codex_home=codex_home, timeout_ms=timeout_ms)
+    socket_path = codex_app_server_socket(codex_home)
+    with CodexAppServerClient(
+        timeout_ms=timeout_ms,
+        codex_home=codex_home,
+        daemon_socket=socket_path,
+    ) as client:
+        if not read_only:
+            resumed = client.request("thread/resume", {
+                "threadId": session_id, "excludeTurns": True,
+                "approvalPolicy": "on-request", "approvalsReviewer": "auto_review",
+            })
+            thread = resumed.get("thread") or {}
+            if (thread.get("status") or {}).get("type") == "active":
+                raise RuntimeError("Codex Worker 仍在执行上一轮，无法派发新事项。")
+        client_user_message_id = f"prompt-sidecar-{uuid.uuid4().hex}"
+        result = client.start_turn(
+            session_id,
+            message,
+            model_id=model_id,
+            read_only=read_only,
+            worker_approval=not read_only,
+            client_user_message_id=client_user_message_id,
+            turn_trigger="queue",
+        )
+    turn = result.get("turn") if isinstance(result.get("turn"), dict) else {}
+    turn_id = str(turn.get("id") or "").strip()
+    return {
+        "accepted": bool(turn_id),
+        "turn_id": turn_id,
+        "client_user_message_id": (
+            _native_turn_client_id(turn) or client_user_message_id
+        ),
+        "effective_model": model_id or "current-thread",
+        "delivery": "app-server",
+        "stop_reason": "" if turn_id else "Codex app-server returned no turn ID.",
+    }
+
+
+def send_codex_read_only_message(
+    session_id: str,
+    message: str,
+    *,
+    model_id: str = "",
+    db_path: Path | None = None,
+    codex_home: Path | None = None,
+    timeout_ms: int = 30000,
+) -> dict[str, Any]:
+    return send_codex_worker_message(
+        session_id, message, model_id=model_id, db_path=db_path, codex_home=codex_home,
+        timeout_ms=timeout_ms, read_only=True,
+    )
+
+
 def send_queued_message(
     session_id: str,
     message: str,
@@ -4825,16 +5026,48 @@ class CodexAppServerClient:
         binary: str = "",
         timeout_ms: int = 10000,
         codex_home: Path | None = None,
+        daemon_socket: Path | None = None,
     ) -> None:
         self.binary = binary or CODEX_BIN
         self.timeout_seconds = max(1.0, timeout_ms / 1000)
         self.codex_home = codex_home
+        self.daemon_socket = daemon_socket
         self.process: subprocess.Popen[str] | None = None
+        self.websocket: Any | None = None
         self.next_id = 1
 
     def __enter__(self) -> "CodexAppServerClient":
         if not self.binary:
             raise RuntimeError("Codex executable not found.")
+        if self.daemon_socket is not None:
+            try:
+                from websockets.sync.client import unix_connect
+            except ImportError as exc:
+                raise BridgeUnavailableError(
+                    "缺少 websockets 依赖，无法启动 Codex 原生 Worker 轮次。"
+                ) from exc
+            try:
+                self.websocket = unix_connect(
+                    str(self.daemon_socket),
+                    proxy=None,
+                    compression=None,
+                    open_timeout=self.timeout_seconds,
+                    close_timeout=2,
+                )
+            except OSError as exc:
+                raise BridgeUnavailableError(
+                    f"Unable to connect to Codex app-server daemon: {exc}"
+                ) from exc
+            self._send({"id": 0, "method": "initialize", "params": {
+                "clientInfo": {
+                    "name": "prompt-sidecar",
+                    "title": "Prompt Sidecar",
+                    "version": "0.4.0",
+                }
+            }})
+            self._wait_for_response(0)
+            self._send({"method": "initialized", "params": {}})
+            return self
         try:
             env = os.environ.copy()
             if self.codex_home is not None:
@@ -4858,6 +5091,13 @@ class CodexAppServerClient:
         return self
 
     def __exit__(self, *args: Any) -> None:
+        if self.websocket is not None:
+            try:
+                self.websocket.close()
+            except Exception:
+                pass
+            self.websocket = None
+            return
         if self.process is None:
             return
         try:
@@ -4871,12 +5111,34 @@ class CodexAppServerClient:
         self.process = None
 
     def _send(self, payload: dict[str, Any]) -> None:
+        if self.websocket is not None:
+            self.websocket.send(json.dumps(payload, ensure_ascii=False))
+            return
         if self.process is None or self.process.stdin is None:
             raise RuntimeError("Codex app-server is not running.")
         self.process.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
         self.process.stdin.flush()
 
     def _wait_for_response(self, request_id: int) -> dict[str, Any]:
+        if self.websocket is not None:
+            deadline = time.monotonic() + self.timeout_seconds
+            while time.monotonic() < deadline:
+                try:
+                    line = self.websocket.recv(
+                        timeout=max(0.0, deadline - time.monotonic()),
+                    )
+                except TimeoutError:
+                    break
+                try:
+                    message = json.loads(line)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if message.get("id") != request_id:
+                    continue
+                if message.get("error"):
+                    raise RuntimeError(str(message["error"].get("message") or message["error"]))
+                return message.get("result") or {}
+            raise RuntimeError("Timed out waiting for Codex app-server.")
         if self.process is None or self.process.stdout is None:
             raise RuntimeError("Codex app-server is not running.")
         selector = selectors.DefaultSelector()
@@ -4943,14 +5205,56 @@ class CodexAppServerClient:
             cursor = next_cursor
         return models[:limit]
 
-    def start_thread(self, cwd: str, model_id: str = "") -> dict[str, Any]:
+    def start_thread(
+        self,
+        cwd: str,
+        model_id: str = "",
+        *,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "cwd": cwd,
             "allowProviderModelFallback": False,
         }
         if model_id:
             params["model"] = model_id
+        if read_only:
+            params["sandbox"] = "read-only"
+            params["approvalPolicy"] = "never"
         return self.request("thread/start", params)
+
+    def start_turn(
+        self,
+        thread_id: str,
+        message: str,
+        *,
+        model_id: str = "",
+        read_only: bool = False,
+        worker_approval: bool = False,
+        client_user_message_id: str = "",
+        turn_trigger: str = "",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "threadId": thread_id,
+            "input": [{"type": "text", "text": message}],
+        }
+        if model_id:
+            params["model"] = model_id
+        if client_user_message_id:
+            params["clientUserMessageId"] = client_user_message_id
+        if turn_trigger:
+            params["turnTrigger"] = turn_trigger
+        if worker_approval:
+            params["sandboxPolicy"] = {"type": "workspaceWrite", "networkAccess": True}
+            params["approvalPolicy"] = "on-request"
+            params["approvalsReviewer"] = "auto_review"
+        elif read_only:
+            params["sandboxPolicy"] = {
+                "type": "readOnly",
+                "networkAccess": False,
+            }
+            params["approvalPolicy"] = "never"
+        return self.request("turn/start", params)
 
     def set_thread_name(self, thread_id: str, name: str) -> dict[str, Any]:
         return self.request("thread/name/set", {
@@ -5041,14 +5345,30 @@ def create_codex_session(
     timeout_ms: int = 30000,
     codex_home: Path | None = None,
     title: str = "",
+    read_only: bool = False,
 ) -> dict[str, Any]:
     requested_cwd = Path(cwd).expanduser() if cwd else Path.cwd()
     if not requested_cwd.is_absolute():
         raise ValueError("新建会话的 cwd 必须是绝对路径。")
     if not requested_cwd.is_dir():
         raise ValueError(f"新建会话目录不存在：{requested_cwd}")
-    with CodexAppServerClient(timeout_ms=timeout_ms, codex_home=codex_home) as client:
-        result = client.start_thread(str(requested_cwd.resolve()), model_id.strip())
+    daemon_socket: Path | None = None
+    if read_only:
+        ensure_codex_app_server_daemon(codex_home=codex_home, timeout_ms=timeout_ms)
+        daemon_socket = codex_app_server_socket(codex_home)
+    with CodexAppServerClient(
+        timeout_ms=timeout_ms,
+        codex_home=codex_home,
+        daemon_socket=daemon_socket,
+    ) as client:
+        if read_only:
+            result = client.start_thread(
+                str(requested_cwd.resolve()),
+                model_id.strip(),
+                read_only=True,
+            )
+        else:
+            result = client.start_thread(str(requested_cwd.resolve()), model_id.strip())
         thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
         session_id = str(thread.get("sessionId") or thread.get("id") or "").strip()
         if not session_id:
@@ -5935,6 +6255,21 @@ def settings_routes() -> SettingsRoutes:
     ))
 
 
+def plan_with_graph(plan: dict[str, Any]) -> dict[str, Any]:
+    """Return a response-only plan copy with a read-only graph projection."""
+    result = copy.deepcopy(plan)
+    for task in result.get("tasks", []):
+        if not isinstance(task, dict):
+            continue
+        task["plan_revisions"] = [
+            {key: value for key, value in record.items() if key != "result_snapshot"}
+            if isinstance(record, dict) else record
+            for record in task.get("plan_revisions", [])
+        ]
+    result["graph"] = build_plan_graph(active_task(result))
+    return result
+
+
 class PromptSidecarHandler(LocalHttpHandler):
     policy = HttpPolicy(lambda: APP_ROOT, lambda: panel_allowed_origins())
     server_version = f"PromptSidecar/{APP_VERSION}"
@@ -5962,7 +6297,7 @@ class PromptSidecarHandler(LocalHttpHandler):
                     raise ValueError("当前桥接不支持轮次规划")
                 plan = TURN_CONTINUATION.get_plan(bridge, session_id, user)
                 self.respond_json({"ok": True, "source": source, "session_id": session_id,
-                                   "plan": plan})
+                                   "plan": plan_with_graph(plan)})
             except NextStepError as exc:
                 self.respond_json({"ok": False, "error": str(exc), "error_code": exc.code}, 409)
             except ValueError as exc:
@@ -5984,6 +6319,8 @@ class PromptSidecarHandler(LocalHttpHandler):
             except (OSError, sqlite3.Error, ValueError, RuntimeError):
                 self.respond_json({"ok": False, "error": "暂时无法读取投递状态。"}, 503)
                 return
+            if isinstance(result.get("plan"), dict):
+                result["plan"] = plan_with_graph(result["plan"])
             self.respond_json({"ok": True, **result})
             return
         if parsed.path == "/api/orchestrator/worktrees":
@@ -6220,21 +6557,86 @@ class PromptSidecarHandler(LocalHttpHandler):
                 )
                 self.respond_json({"ok": True, "run": run})
                 return
+            stage_action = re.fullmatch(
+                r"/api/orchestrator/runs/([^/]+)/stage-plan/(approve|reject|retry)", path,
+            )
+            if stage_action:
+                run_id, action = stage_action.groups()
+                service = get_orchestrator_service()
+                request_id = str(body.get("request_id") or "").strip()
+                draft_digest = str(body.get("draft_digest") or "").strip()
+                reason = str(body.get("reason") or "").strip()
+                if not request_id:
+                    raise ValueError("request_id is required")
+                if action in {"approve", "reject"} and not draft_digest:
+                    raise ValueError("draft_digest is required")
+                if action == "approve":
+                    result = service.approve_stage_plan(
+                        run_id, request_id=request_id, draft_digest=draft_digest,
+                        user_id=prompt_user, reason=reason,
+                        worker_verification=body.get("worker_verification") is True,
+                    )
+                elif action == "reject":
+                    result = service.reject_stage_plan(
+                        run_id, request_id=request_id, draft_digest=draft_digest,
+                        user_id=prompt_user, reason=reason,
+                    )
+                else:
+                    result = service.retry_stage_plan(
+                        run_id, request_id=request_id, draft_digest=draft_digest,
+                        user_id=prompt_user, reason=reason,
+                    )
+                self.respond_json({"ok": True, **result})
+                return
+            stage_skip = re.fullmatch(r"/api/orchestrator/runs/([^/]+)/skip-stage", path)
+            if stage_skip:
+                result = get_orchestrator_service().skip_stage(
+                    stage_skip[1], expected_version=body.get("version"),
+                    reason=str(body.get("reason") or "").strip(), user_id=prompt_user,
+                )
+                self.respond_json({"ok": True, **result, "plan": plan_with_graph(result["plan"])})
+                return
             run_action = re.fullmatch(
-                r"/api/orchestrator/runs/([^/]+)/(start|pause|resume|policy|recover)", path,
+                r"/api/orchestrator/runs/([^/]+)/(start|pause|resume|policy|recover|cancel)", path,
             )
             if run_action:
                 run_id, action = run_action.groups()
                 service = get_orchestrator_service()
                 if action == "start":
-                    run = service.start_run(run_id)
+                    run = service.start_run(
+                        run_id, worker_verification=body.get("worker_verification") is True,
+                        user_id=prompt_user,
+                    )
                 elif action == "pause":
                     run = service.pause_run(run_id)
                 elif action == "resume":
-                    run = service.resume_run(run_id)
+                    run = service.resume_run(
+                        run_id, worker_verification=body.get("worker_verification") is True,
+                        user_id=prompt_user,
+                    )
                 elif action == "policy":
-                    run = service.set_auto_accept_l1(
-                        run_id, body.get("auto_accept_l1"),
+                    if "approve_verification_commands" in body:
+                        run = service.approve_verification_commands(
+                            run_id, commands=body["approve_verification_commands"],
+                            user_id=prompt_user,
+                        )
+                    elif "stage_planning_enabled" in body:
+                        run = service.set_stage_planning(
+                            run_id,
+                            enabled=body.get("stage_planning_enabled"),
+                            user_id=prompt_user,
+                            provider=str(body.get("stage_planning_provider") or ""),
+                            model_id=str(body.get("stage_planning_model") or ""),
+                            timeout_seconds=body.get("stage_planning_timeout", 120),
+                        )
+                    else:
+                        run = service.set_auto_accept_l1(
+                            run_id, body.get("auto_accept_l1"),
+                        )
+                elif action == "cancel":
+                    run = service.cancel_run(
+                        run_id, user_id=prompt_user,
+                        reason=str(body.get("reason") or "").strip(),
                     )
                 else:
                     run = service.recover_run(
@@ -6244,7 +6646,7 @@ class PromptSidecarHandler(LocalHttpHandler):
                 self.respond_json({"ok": True, "run": run})
                 return
             item_action = re.fullmatch(
-                r"/api/orchestrator/items/([^/]+)/(approve|retry)", path,
+                r"/api/orchestrator/items/([^/]+)/(approve|complete|retry|abandon)", path,
             )
             if item_action:
                 item_id, action = item_action.groups()
@@ -6255,6 +6657,8 @@ class PromptSidecarHandler(LocalHttpHandler):
                     try:
                         plan = get_orchestrator_service().approve_item(
                             run_id, item_id, reason=str(body.get("reason") or "").strip(),
+                            risk_acknowledged=body.get("risk_acknowledged") is True,
+                            user_id=prompt_user,
                         )
                         self.respond_json({"ok": True, "plan": plan})
                     except ValueError as exc:
@@ -6266,9 +6670,29 @@ class PromptSidecarHandler(LocalHttpHandler):
                             status=409,
                         )
                     return
+                if action == "complete":
+                    service = get_orchestrator_service()
+                    plan = service.complete_item(
+                        run_id, item_id,
+                        evidence=str(body.get("evidence") or "").strip(),
+                        commit=str(body.get("commit") or "").strip(),
+                        user_id=prompt_user,
+                    )
+                    run = service.store.get_run(run_id)
+                    self.respond_json({
+                        "ok": True, "source": run.get("scope", ["", ""])[0],
+                        "session_id": run["session_id"], "plan": plan,
+                    })
+                    return
                 reason = str(body.get("reason") or "").strip()
+                if action == "abandon":
+                    attempt = get_orchestrator_service().abandon_item(
+                        run_id, item_id, reason=reason, user_id=prompt_user,
+                    )
+                    self.respond_json({"ok": True, "attempt": attempt})
+                    return
                 attempt = get_orchestrator_service().retry(
-                    run_id, item_id, reason=reason,
+                    run_id, item_id, reason=reason, user_id=prompt_user,
                 )
                 self.respond_json({"ok": True, "attempt": attempt})
                 return
@@ -6343,9 +6767,23 @@ class PromptSidecarHandler(LocalHttpHandler):
                 bridge = resolve_bridge(source)
                 if not bridge.capabilities().get("turn_continuation", {}).get("analysis"):
                     raise ValueError("当前桥接不支持轮次规划")
+                active_run = active_orchestrator_run_for_session(
+                    bridge, session_id, prompt_user,
+                )
+                action = str(body.get("action") or "").strip()
+                if active_run is not None:
+                    self.respond_json(
+                        {
+                            "ok": False,
+                            "error": "该会话有自动调度运行，请先取消或终结运行后再修改计划。",
+                            "error_code": "orchestrator_active",
+                        },
+                        status=409,
+                    )
+                    return
                 result = TURN_CONTINUATION.update_plan(bridge, session_id, body, prompt_user)
                 self.respond_json({"ok": True, "source": source, "session_id": session_id,
-                                   "plan": result})
+                                   "plan": plan_with_graph(result)})
                 return
             if path == "/api/next-step":
                 polish_provider, polish_model = requested_polish_model(body)
@@ -6367,6 +6805,20 @@ class PromptSidecarHandler(LocalHttpHandler):
                 source = str(body.get("source", "")).strip() or "codex"
                 session_id = str(body.get("session_id", "")).strip()
                 bridge = resolve_bridge(source)
+                if session_id:
+                    active_run = active_orchestrator_run_for_session(
+                        bridge, session_id, prompt_user,
+                    )
+                    if active_run is not None:
+                        self.respond_json(
+                            {
+                                "ok": False,
+                                "error": "该会话有自动调度运行，请先取消或终结运行后再分析下一步。",
+                                "error_code": "orchestrator_active",
+                            },
+                            status=409,
+                        )
+                        return
                 continuation = bridge.capabilities().get("turn_continuation")
                 if session_id and continuation and continuation["analysis"]:
                     answer = str(body.get("answer", "")).strip()
@@ -6398,6 +6850,7 @@ class PromptSidecarHandler(LocalHttpHandler):
                         selected_item_id=body.get("selected_item_id", ""),
                         task_id=body.get("task_id", ""), plan_version=body.get("plan_version"),
                     )
+                    result["plan"] = plan_with_graph(result["plan"])
                     self.respond_json({
                         "ok": True, "source": source, "session_id": session_id,
                         **result, **model_used,
@@ -6461,6 +6914,19 @@ class PromptSidecarHandler(LocalHttpHandler):
                 if not isinstance(message, str) or not message.strip() or "\x00" in message:
                     raise ValueError("Message is required")
                 bridge = resolve_bridge(source)
+                active_run = active_orchestrator_run_for_session(
+                    bridge, session_id, prompt_user,
+                )
+                if active_run is not None:
+                    self.respond_json(
+                        {
+                            "ok": False,
+                            "error": "该会话有自动调度运行，请先取消或终结运行后再手动发送。",
+                            "error_code": "orchestrator_active",
+                        },
+                        status=409,
+                    )
+                    return
                 fingerprint = ""
                 if ("project_fingerprint" in body
                         or ("analysis_id" in body and selection is not None)):
@@ -6481,6 +6947,8 @@ class PromptSidecarHandler(LocalHttpHandler):
                         bridge, session_id, analysis_id, message, mode,
                         project_fingerprint=fingerprint, user_id=prompt_user,
                     )
+                    if isinstance(result.get("plan"), dict):
+                        result["plan"] = plan_with_graph(result["plan"])
                     self.respond_json({"ok": True, "source": source, "mode": mode, **result})
                     return
                 message = message.strip()
@@ -6495,14 +6963,17 @@ class PromptSidecarHandler(LocalHttpHandler):
                 sent = bridge.send(send_request)
                 sent.setdefault("effective_model", effective_model)
                 sent.update(verified_session_model(bridge, session_id))
+                rejected = sent.get("accepted") is False or sent.get("delivery") == "rejected"
                 self.respond_json(
                     {
-                        "ok": True,
-                        "queued": True,
                         "source": source,
                         "mode": mode,
                         "session_id": session_id,
                         **sent,
+                        "ok": not rejected,
+                        "queued": not rejected,
+                        **({"error": sent.get("stop_reason") or "目标桥接未接受消息。"}
+                           if rejected else {}),
                     }
                 )
                 return

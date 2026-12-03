@@ -13,7 +13,9 @@ from typing import Any
 
 from bridges.contracts import SendMode, SessionBridge
 from continuation_store import ContinuationStore, PlanConflict
-from continuation_plan import PlanManager, active_task, prompt_ledger, selectable_items
+from continuation_plan import (
+    PlanManager, active_task, planning_state, prompt_ledger, selectable_items,
+)
 from project_space import append_project_uses, model_evidence, prepare_preview, project_fingerprint
 from skill_matching import PRESERVE_NAMED_SKILLS, SkillMatching
 
@@ -76,11 +78,13 @@ def _build_prompt(
     mode_instructions: str, output_contract: str,
     ledger: dict[str, Any] | None = None, direction: str = "",
     selected_item_id: str = "", linked_results: dict[str, str] | None = None,
+    planning: dict[str, Any] | None = None,
 ) -> str:
     context = json.dumps({
         "anchor": basis, "user_decisions": decisions, "older_turns": history,
         "saved_plan": ledger or {}, "explicit_direction": direction,
         "selected_item_id": selected_item_id, "linked_results": linked_results or {},
+        "planning_state": planning or {},
     }, ensure_ascii=False)
     return f"""Generate one editable user message for the next agent turn. Do not execute it.
 Anchor on the supplied latest completed turn's user request and final result. Older turns are
@@ -93,13 +97,26 @@ the user's request that still apply to the next step. Never invent facts or perm
 If the user requires evidence before a subsequent action, scope the request to collecting and
 reporting that evidence. Do not authorize the subsequent action in the same request.
 A completed turn is not necessarily a completed goal. Identify the overall goal, current stage,
-and whether the requested analysis/design/implementation stage has been delivered. Offer the next
-useful stage as a suggested direction when supported by the result, even if the user has not explicitly
-chosen it. Inferred intent is a recommendation, NEVER permission to implement or expand scope.
+and whether the requested analysis/design/implementation stage has been delivered. When a next
+stage materially advances the goal, you may recommend that direction in request_text. Inferred
+intent is a recommendation, NEVER permission to implement or expand scope.
 The saved_plan tasks array contains only the current active task. archived_tasks is compact history:
 never continue its unfinished items, copy them into the active task, or treat them as current unless
-the user explicitly asks to resume that named task. If the latest request is a new independent issue,
-return task_relation new so the old task is archived.
+the user explicitly asks to resume that named task.
+The supplied planning_state is authoritative for this turn. Follow it:
+- execute_existing: focus only on an existing current-stage item. Do not add new items; keep the
+  existing task and stage unchanged.
+- replan_same_task: keep the same task and current stage, and only add or repair current-stage work.
+- stage_completion or goal_complete: do not create work items or a request.
+- new_task: only when no active task exists or the user has an explicit independent goal.
+- direction_review: the previous goal is complete and explicit_direction is the current user's
+  new input. Decide whether it is same, new, or uncertain. Use new only when the direction is an
+  independent goal and copy an exact sentence from explicit_direction into task_relation_quote.
+  Use same only when the direction clearly extends the existing goal. Otherwise use uncertain and
+  ask one concise relationship question. Do not silently keep goal_complete.
+If the latest request starts an independent goal, return task_relation new and copy the exact user
+sentence into task_relation_quote. Without that exact quote the result must be same or uncertain;
+never archive the old task on an inferred relationship.
 For a conditional follow-up such as “fix only if verification finds a problem”, set
 activation_condition to on_dependency_failure, set activation_item_id to the verification item,
 and set requires_approval true. A dependency becoming completed is not proof that the condition
@@ -110,7 +127,8 @@ blocks its dependent item. Preserve independent verification as a separate item.
 by section titles or put limitations first by default. Preserve all unfinished items in saved_plan;
 omission is not completion. Original enduring constraints remain effective until the user changes them. A restriction explicitly
 limited to the previous turn (such as 'this round analyze only') is NOT automatically a permanent
-ban on proposing a design stage. Keep that next stage suggested until selected by the user.
+ban on proposing a design stage. Any proposed next stage remains outside the active scope until
+selected by the user.
 Preserve explicitly named skills and conditional user requirements in item completion criteria or
 constraints with their exact names, not generic placeholders.
 For example, an analysis that already establishes missing persistent todos may recommend designing
@@ -123,13 +141,10 @@ Sending a selected next-stage item advances the stage. Do not create a hard bloc
 and needs user selection. Selection happens through reviewing/sending the draft. Do not call missing
 verification evidence a blocker to a task whose purpose is collecting that very evidence; only an
 external prerequisite the agent cannot currently satisfy is a blocker.
-Extract work, verification, proposals and constraints separately. Never turn a prohibition into work
-that removes the prohibition. If the final result explicitly names unfinished work, an unverified
-path, or a concrete follow-up for the same task, retain it in the plan rather than forcing it all
-into the next request. For example, an implementation with an unverified upgrade path
-calls for verifying the upgrade from the previous stable version, checking whether existing
-configuration is retained, and reporting differences and results, when these are relevant to the
-record. For a verification task, ask for reproduction steps and evidence if a defect is found.
+Never turn a prohibition into work that removes the prohibition. Retain unfinished work that is
+needed for the user's goal. An unverified detail belongs in the related item's completion criteria
+unless verifying it is an independent deliverable.
+For a verification task, ask for reproduction steps and evidence if a defect is found.
 For example, if the upgrade loses configuration, report how to reproduce the loss and include
 the supporting evidence before making any fixes.
 Return status ready and request_text when that next step is actionable. Leave ordinary implementation
@@ -142,24 +157,36 @@ reason (short explanation grounded in the evidence), questions (list, empty unle
 output_requirements (natural-language strings encoding the selected output contract),
 execution_guidance (natural-language strings encoding the selected mode for the receiving agent,
 never include instructions addressed to the prompt rewriter), and plan. PLAN_ANALYSIS_CONTRACT_V1: plan is REQUIRED and has:
-task_relation (same|new|uncertain), task_id (existing id when same), goal,
-stage (highest stage actually reached: analysis|design|implementation|verification), stage_status (in_progress|completed),
+task_relation (same|new|uncertain), task_relation_quote (exact current-user quote for new),
+task_id (existing id when same), goal,
+stage (highest stage actually reached: analysis|design|pre_implementation_verification|implementation|verification), stage_status (in_progress|completed),
 stage_quote (exact current-turn evidence when changing stage),
 goal_basis (explicit|inferred), reason, constraints (turn-scoped strings; never repeat a
 persistent_constraints value),
 persistent_constraints (task-scoped strings), removed_persistent_constraints (exact
 active strings to remove when the user has changed them), items, updates.
-items describe ALL remaining work and supported future proposals, not only the chosen next action.
+Keep items to the minimum needed for the user's current goal. Reuse saved items.
+One independently useful deliverable should be one item. Combine routine investigation, execution,
+and checks for the same deliverable within a stage when they share inputs and authorization.
+Put routine checks in completion_criteria. Split only for a real dependency, different authorization,
+or a separately usable deliverable. Never create filler for a stage.
+Default to zero new suggested items. Suggest at most one concrete, evidence-backed follow-up with a
+distinct outcome that materially advances the current goal. Preserve separate conditional options
+explicitly requested by the user. Omit speculative work and repeats of existing items.
 Each item has key (stable across rounds), id (when existing), title, kind (work|verification|proposal),
 stage, scope (in_scope|suggested), priority (1 highest to 3 lowest), order (integer),
 depends_on (keys of other items or existing ids), reason (why now), blocker (only actual blocker),
 blocker_evidence_quote (exact quote proving an existing blocker), owner (agent|user),
 completion_criteria (strings), source_quote (exact quote from current evidence),
 actions (concrete verbs such as read/create/edit/test), write_paths (bounded relative paths that
-the item may modify; required whenever actions can write), verification_commands (optional argv
-arrays). Items that create or modify files must declare both actions and write_paths so the
-scheduler can classify them as L1 instead of read-only L0.
-Use a suggested proposal for an unchosen next stage, retaining the user's present scope restrictions.
+the item may modify; required whenever actions can write), verification_profile
+(docs_only|repository_governance|code|release).
+Describe observable outcomes and relevant checks in completion_criteria.
+Items that create or modify files must declare both actions and write_paths so the scheduler can
+classify them as L1 instead of read-only L0. Choose verification_profile from write_paths:
+docs_only for README, AGENTS, and documentation-only changes; repository_governance for
+manifest.yaml or projects/ changes; release for release artifacts; code otherwise.
+Do not create a suggestion merely because a next stage has not been chosen.
 Use task_relation=new only for an explicitly different user goal, not merely a narrower generated
 follow-up in the same task. Use uncertain with a concise question if task identity is ambiguous.
 Never transfer old items to an unrelated task. Stable saved item ids must be reused.
@@ -243,14 +270,20 @@ class TurnContinuation:
         task_id: str = "", plan_version: int | None = None,
     ) -> dict[str, Any]:
         skills = skills or SkillMatching()
+        user_direction = "\n".join(
+            value for value in (_string(direction, 32_768), _string(answer, 4_000)) if value
+        )
         scope = bridge.turn_scope()
         ledger = self.get_plan(bridge, session_id, user_id)
+        planning = planning_state(ledger, selected_item_id, direction=user_direction)
         selected = None
         if selected_item_id:
             task = active_task(ledger)
             if (not task or task["id"] != task_id or ledger["version"] != plan_version):
                 raise NextStepError("plan_conflict", "待办清单已有变化，请刷新后选择。")
-            selected = next((item for item in selectable_items(task)
+            selected = next((item for item in selectable_items(
+                task, stage=task["stage"],
+            )
                              if item["id"] == selected_item_id), None)
             if not selected:
                 raise NextStepError("next_step_not_ready", "该事项尚不可执行，请先处理依赖或阻塞。")
@@ -276,6 +309,7 @@ class TurnContinuation:
             "status": status, "analysis_id": "", "anchor_turn_id": "",
             "request_text": "", "basis": {}, "questions": [],
             "skill_matching": skills.response(), "plan": ledger,
+            **planning,
         }
         if project_space is not None:
             response.update(project_space=prepare_preview(project_space),
@@ -290,6 +324,18 @@ class TurnContinuation:
             "final_result": _string(anchor["final_result"], 32_768),
             "evidence": [_string(item, 600) for item in anchor["evidence"][:8]],
         }
+        planning = planning_state(ledger, selected_item_id, direction=user_direction)
+        response.update(planning)
+        if planning["planning_mode"] in {"stage_completion", "goal_complete"}:
+            response.update(
+                status="stage_ready"
+                if planning["planning_mode"] == "stage_completion" else "completed",
+                plan=ledger,
+                request_text="",
+                questions=[],
+                context_warnings=self._context_warnings(snapshot),
+            )
+            return response
         decisions = []
         if previous:
             decisions = [*previous.decisions, {"answer": answer}][-5:]
@@ -300,7 +346,8 @@ class TurnContinuation:
         result_evidence = self._delivery_result_evidence(scope, session_id, user_id)
         prompt = _build_prompt(
             basis, history, decisions, mode_instructions, output_contract,
-            prompt_ledger(ledger), direction, selected_item_id, result_evidence,
+            prompt_ledger(ledger), user_direction, selected_item_id, result_evidence,
+            planning=planning,
         )
         evidence = model_evidence(project_space) if project_space is not None else ""
         if evidence:
@@ -335,15 +382,30 @@ class TurnContinuation:
                     scope, session_id, proposal, anchor, snapshot["revision"],
                     expected_version=ledger["version"], user_id=user_id,
                     result_evidence=result_evidence,
+                    planning_mode=planning["planning_mode"],
+                    direction=user_direction,
                 )
             except PlanConflict as exc:
                 raise NextStepError("plan_conflict", "待办清单已变化，请重新分析。") from exc
             selected_task = active_task(ledger)
+            planning = planning_state(
+                ledger, selected_item_id, direction=user_direction,
+            )
+            response.update(planning)
             if ledger.get("decision_required") or proposal.get("task_relation") == "uncertain":
                 status, request = "needs_user_decision", ""
                 questions = questions or ["这轮是继续当前任务，还是开始一个独立的新任务？"]
+            elif planning["planning_mode"] in {"stage_completion", "goal_complete"}:
+                status = (
+                    "stage_ready"
+                    if planning["planning_mode"] == "stage_completion" else "completed"
+                )
+                request = ""
             elif selected_task:
-                available = selectable_items(selected_task)
+                available = selectable_items(
+                    selected_task, stage=selected_task["stage"],
+                    scope=None if selected_item_id else "in_scope",
+                )
                 wanted = selected_item_id or selected_task.get("recommended_item_id")
                 selected = next((item for item in available if item["id"] == wanted), None)
                 if selected is None and not selected_item_id and available:
@@ -430,7 +492,10 @@ class TurnContinuation:
                 task = active_task(ledger)
                 if (ledger["version"] != review.plan_version or not task
                         or task["id"] != review.task_id or not any(
-                            item["id"] == review.item_id for item in selectable_items(task))):
+                            item["id"] == review.item_id for item in selectable_items(
+                                task, stage=task["stage"],
+                            )
+                        )):
                     raise NextStepError("plan_conflict", "待办清单已变化，请重新生成草稿。")
             snapshot = bridge.read_turns(session_id)
             if (snapshot["status"] != "ready" or snapshot["revision"] != review.revision
@@ -445,6 +510,7 @@ class TurnContinuation:
                         scope, session_id, task_id=review.task_id,
                         item_id=review.item_id, status="in_progress",
                         reason="已提交发送，尚未确认开始或完成。", user_id=user_id,
+                        authorize_suggested=True,
                     )
                 except (PlanConflict, ValueError) as exc:
                     raise NextStepError(
@@ -514,14 +580,54 @@ class TurnContinuation:
         return warnings
 
     @staticmethod
+    def _approved_completion_criteria(item: dict[str, Any]) -> list[str]:
+        criteria = [
+            value for value in item.get("completion_criteria", [])
+            if isinstance(value, str) and value
+        ]
+        if item.get("approval_status") != "approved" or not item.get("approval_scope"):
+            return criteria
+        authorization_only = (
+            "用户明确选择是否", "明确确认历史重写", "明确确认.*不可逆影响",
+            "仅在获得明确授权后", "报告授权记录是否", "报告是否已明确确认",
+            "报告是否与现有持久约束冲突",
+        )
+        filtered = [
+            value for value in criteria
+            if not any(re.search(pattern, value) for pattern in authorization_only)
+        ]
+        filtered = [
+            "按已确认授权范围执行并验证远程结果。"
+            if value == "仅在获得明确授权后执行并验证远程结果。" else value
+            for value in filtered
+        ]
+        if not filtered or not any("执行" in value for value in filtered):
+            filtered.append("按已确认授权范围执行，并报告实际结果、验证证据和剩余工作。")
+        return filtered
+
+    @staticmethod
     def _item_request(
         task: dict[str, Any], item: dict[str, Any], contract: str, mode: str,
         generated: dict[str, Any],
     ) -> str:
-        criteria = "\n".join(f"- {value}" for value in item.get("completion_criteria", []))
+        criteria = "\n".join(
+            f"- {value}" for value in TurnContinuation._approved_completion_criteria(item)
+        )
         constraints = "\n".join(f"- {value}" for value in dict.fromkeys([
             *task.get("persistent_constraints", []), *task.get("constraints", []),
         ]))
+        authorization = ""
+        if item.get("approval_status") == "approved" and item.get("approval_scope"):
+            authorization = (
+                f"已确认授权范围：{item.get('approval_scope', '')}\n"
+                "不可逆影响已确认：是\n"
+            )
+        evidence_refs = item.get("execution_evidence", [])
+        evidence = "\n".join(
+            f"- {reference.get('title') or reference.get('item_id')}："
+            f"{reference.get('summary', '')}"
+            for reference in evidence_refs if isinstance(reference, dict)
+        )
         structure = re.search(r"^structure: (.+)$", contract, re.MULTILINE)
         style = re.search(r"^style: (.+)$", contract, re.MULTILINE)
         order = structure.group(1).replace(" > ", " → ") if structure else "结论 → 变更 → 验证 → 限制 → 下一步"
@@ -539,13 +645,17 @@ class TurnContinuation:
             execution += "\n" + mode[mode.index("Agent 执行协议："):]
         suggested = ("这是本次选择的建议方向，仅推进下述事项。不要将其他建议视为已授权工作。\n"
                      if item.get("scope") == "suggested" else "")
+        reason = _string(item.get("reason"), 4000)
+        if item.get("approval_status") == "approved" and item.get("approval_scope"):
+            reason = f"用户已批准具体执行范围：{item.get('approval_scope')}"
         return (
             f"当前目标：{task.get('goal', '')}\n"
             f"本轮事项：{item['title']}\n事项编号：{item['id']}\n"
             f"阶段：{item.get('stage', task.get('stage', ''))}\n{suggested}"
-            f"推进理由：{item.get('reason', '')}\n"
-            f"完成条件：\n{criteria or '- 报告实际结果和可核对的证据。'}\n"
-            f"持续约束：\n{constraints or '- 保持原任务范围与已有权限边界。'}\n"
+            f"{authorization}推进理由：{reason}\n"
+            + (f"执行依据：\n{evidence}\n" if evidence else "")
+            + f"完成条件：\n{criteria or '- 报告实际结果和可核对的证据。'}\n"
+            + f"持续约束：\n{constraints or '- 保持原任务范围与已有权限边界。'}\n"
             "仅处理本轮事项；若发现阻塞，请说明影响和需要满足的条件。"
             "不要把排队、开始执行或未再次提及当作完成。报告事项编号、实际验证证据和剩余工作。\n"
             "继续遵守原请求中适用于本事项的具名技能和条件指令。\n"
@@ -618,6 +728,8 @@ class TurnContinuation:
         for key in ("task_id", "action", "item_id", "reason", "evidence", "commit"):
             if not isinstance(body.get(key, ""), str) or len(body.get(key, "")) > 8_000:
                 raise ValueError(f"{key} 必须是有效文本")
+        if type(body.get("risk_acknowledged", False)) is not bool:
+            raise ValueError("risk_acknowledged 必须是布尔值")
         with self._lock:
             try:
                 return self.plans.update(
@@ -625,7 +737,9 @@ class TurnContinuation:
                     task_id=body.get("task_id", ""), action=body.get("action", ""),
                     item_id=body.get("item_id", ""), reason=body.get("reason", ""),
                     evidence=body.get("evidence", ""), commit=body.get("commit", ""),
-                    order=body.get("order"), user_id=user_id,
+                    order=body.get("order"),
+                    risk_acknowledged=body.get("risk_acknowledged", False),
+                    user_id=user_id,
                 )
             except PlanConflict as exc:
                 raise NextStepError("plan_conflict", "待办清单已有变化，请刷新后重试。") from exc

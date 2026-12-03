@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -11,7 +12,11 @@ from typing import Any, Iterable
 from continuation_store import ContinuationStore
 
 
-RUN_STATUSES = {"created", "running", "paused", "completed", "cancelled", "failed"}
+RUN_STATUSES = {
+    "created", "running", "paused", "waiting_stage_plan",
+    "waiting_stage_approval", "waiting_user", "completed", "cancelled", "failed",
+}
+NON_TERMINAL_RUN_STATUSES = RUN_STATUSES - {"completed", "cancelled"}
 ACTIVE_ATTEMPT_STATUSES = {"reserved", "sent", "started", "result_ready"}
 ATTEMPT_STATUSES = ACTIVE_ATTEMPT_STATUSES | {
     "accepted", "unknown", "failed", "exception", "cancelled",
@@ -22,7 +27,7 @@ ATTEMPT_TRANSITIONS = {
     "started": {"result_ready", "unknown", "failed", "exception"},
     "result_ready": {"accepted", "unknown", "failed", "exception"},
     "accepted": set(),
-    "unknown": {"started", "result_ready", "failed", "exception"},
+    "unknown": {"started", "result_ready", "failed", "exception", "cancelled"},
     "failed": set(),
     "exception": {"failed"},
     "cancelled": set(),
@@ -92,6 +97,9 @@ class OrchestratorStore:
                     policy_json TEXT NOT NULL,
                     version INTEGER NOT NULL,
                     last_error TEXT NOT NULL DEFAULT '',
+                    wait_code TEXT NOT NULL DEFAULT '',
+                    stall_count INTEGER NOT NULL DEFAULT 0,
+                    progress_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -147,6 +155,7 @@ class OrchestratorStore:
                     resources_json TEXT NOT NULL,
                     reason TEXT NOT NULL DEFAULT '',
                     result_json TEXT NOT NULL DEFAULT '{}',
+                    dispatched_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -199,6 +208,31 @@ class OrchestratorStore:
                     ON orchestrator_events(run_id, event_id);
                 """
             )
+        # Keep additive ALTERs in a separate transaction. ``executescript`` commits the
+        # current transaction, so doing both in one context can let two initializers race
+        # between PRAGMA and ALTER. SQLite serializes this second transaction and the
+        # loser observes the columns added by its peer.
+        with self.store.transaction() as connection:
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(orchestrator_runs)")
+            }
+            for name, declaration in (
+                ("wait_code", "TEXT NOT NULL DEFAULT ''"),
+                ("stall_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("progress_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("dispatched_at", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if name not in columns:
+                    connection.execute(
+                        f"ALTER TABLE orchestrator_runs ADD COLUMN {name} {declaration}"
+                    )
+            attempt_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(dispatch_attempts)")
+            }
+            if "dispatched_at" not in attempt_columns:
+                connection.execute(
+                    "ALTER TABLE dispatch_attempts ADD COLUMN dispatched_at TEXT NOT NULL DEFAULT ''"
+                )
 
     @staticmethod
     def _run(row: tuple) -> dict:
@@ -214,8 +248,11 @@ class OrchestratorStore:
             "policy": _loads(row[8], {}),
             "version": row[9],
             "last_error": row[10],
-            "created_at": row[11],
-            "updated_at": row[12],
+            "wait_code": row[11],
+            "stall_count": row[12],
+            "progress": _loads(row[13], {}),
+            "created_at": row[14],
+            "updated_at": row[15],
         }
 
     @staticmethod
@@ -251,8 +288,9 @@ class OrchestratorStore:
             "resources": _loads(row[10], []),
             "reason": row[11],
             "result": _loads(row[12], {}),
-            "created_at": row[13],
-            "updated_at": row[14],
+            "dispatched_at": row[13],
+            "created_at": row[14],
+            "updated_at": row[15],
         }
 
     @staticmethod
@@ -287,6 +325,8 @@ class OrchestratorStore:
         if type(max_workers) is not int or max_workers < 1 or max_workers > 64:
             raise ValueError("max_workers must be between 1 and 64")
         now = _now()
+        active_statuses = tuple(sorted(NON_TERMINAL_RUN_STATUSES))
+        placeholders = ",".join("?" for _ in active_statuses)
         values = (
             run_id, _required_text(plan_id, "plan_id"), _required_text(task_id, "task_id"),
             _json(list(scope)), _required_text(session_id, "session_id"),
@@ -294,20 +334,46 @@ class OrchestratorStore:
             _json(policy or {}), 1, "", now, now,
         )
         with self.store.transaction() as connection:
+            existing = connection.execute(
+                f"SELECT run_id FROM orchestrator_runs WHERE task_id = ? "
+                f"AND status IN ({placeholders}) LIMIT 1",
+                (task_id, *active_statuses),
+            ).fetchone()
+            if existing is not None:
+                raise StateConflict("task already has a non-terminal run")
             try:
                 connection.execute(
-                    "INSERT INTO orchestrator_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO orchestrator_runs "
+                    "(run_id,plan_id,task_id,scope_json,session_id,user_id,status,"
+                    "max_workers,policy_json,version,last_error,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     values,
                 )
             except sqlite3.IntegrityError as exc:
                 raise StateConflict("run already exists") from exc
         return self.get_run(run_id)
 
+    def find_active_run_for_task(
+        self, scope: Iterable[str], task_id: str,
+    ) -> dict | None:
+        """Return a run that still owns or can resume work for this task."""
+        statuses = tuple(sorted(NON_TERMINAL_RUN_STATUSES))
+        placeholders = ",".join("?" for _ in statuses)
+        with self.store.transaction() as connection:
+            row = connection.execute(
+                f"SELECT run_id FROM orchestrator_runs WHERE scope_json = ? "
+                f"AND task_id = ? AND status IN ({placeholders}) "
+                f"ORDER BY updated_at DESC LIMIT 1",
+                (json.dumps(list(scope)), task_id, *statuses),
+            ).fetchone()
+        return self.get_run(row[0]) if row else None
+
     def get_run(self, run_id: str) -> dict:
         with self.store.transaction() as connection:
             row = connection.execute(
                 "SELECT run_id, plan_id, task_id, scope_json, session_id, user_id, status, "
-                "max_workers, policy_json, version, last_error, created_at, updated_at "
+                "max_workers, policy_json, version, last_error, wait_code, stall_count, "
+                "progress_json, created_at, updated_at "
                 "FROM orchestrator_runs WHERE run_id = ?", (run_id,),
             ).fetchone()
         if row is None:
@@ -321,14 +387,16 @@ class OrchestratorStore:
                 placeholders = ",".join("?" for _ in status_values)
                 rows = connection.execute(
                     "SELECT run_id, plan_id, task_id, scope_json, session_id, user_id, status, "
-                    "max_workers, policy_json, version, last_error, created_at, updated_at "
+                    "max_workers, policy_json, version, last_error, wait_code, stall_count, "
+                    "progress_json, created_at, updated_at "
                     f"FROM orchestrator_runs WHERE status IN ({placeholders}) "
                     "ORDER BY created_at, run_id", status_values,
                 ).fetchall()
             else:
                 rows = connection.execute(
                     "SELECT run_id, plan_id, task_id, scope_json, session_id, user_id, status, "
-                    "max_workers, policy_json, version, last_error, created_at, updated_at "
+                    "max_workers, policy_json, version, last_error, wait_code, stall_count, "
+                    "progress_json, created_at, updated_at "
                     "FROM orchestrator_runs ORDER BY created_at, run_id"
                 ).fetchall()
         return [self._run(row) for row in rows]
@@ -340,6 +408,8 @@ class OrchestratorStore:
         status: str,
         *,
         last_error: str | None = None,
+        wait_code: str | None = None,
+        policy_patch: dict | None = None,
     ) -> dict:
         if status not in RUN_STATUSES:
             raise ValueError("Invalid run status")
@@ -347,28 +417,65 @@ class OrchestratorStore:
         unchanged = False
         with self.store.transaction() as connection:
             row = connection.execute(
-                "SELECT status, version FROM orchestrator_runs WHERE run_id = ?", (run_id,),
+                "SELECT status, version, last_error, wait_code, policy_json "
+                "FROM orchestrator_runs WHERE run_id = ?", (run_id,),
             ).fetchone()
             if row is None:
                 raise StateConflict("run not found")
             if row[0] not in expected:
                 raise StateConflict(f"run state changed: expected {sorted(expected)}, got {row[0]}")
-            if row[0] == status:
+            next_error = row[2] if last_error is None else (
+                _required_text(last_error, "last_error", 4000) if last_error else ""
+            )
+            next_wait_code = (
+                (row[3] if wait_code is None else wait_code.strip())
+                if status == "waiting_user" else ""
+            )
+            if (row[0] == status and row[2] == next_error and row[3] == next_wait_code
+                    and not policy_patch):
                 unchanged = True
             else:
-                assignments = "status = ?, version = version + 1, updated_at = ?"
-                params: list[object] = [status, _now()]
-                if last_error is not None:
-                    assignments += ", last_error = ?"
-                    params.append(
-                        _required_text(last_error, "last_error", 4000) if last_error else ""
-                    )
+                assignments = (
+                    "status = ?, version = version + 1, updated_at = ?, "
+                    "last_error = ?, wait_code = ?"
+                )
+                params: list[object] = [
+                    status, _now(), next_error, next_wait_code,
+                ]
+                if policy_patch:
+                    assignments += ", policy_json = ?"
+                    params.append(_json({**_loads(row[4], {}), **policy_patch}))
                 params.append(run_id)
                 connection.execute(
                     f"UPDATE orchestrator_runs SET {assignments} WHERE run_id = ?", params,
                 )
         if unchanged:
             return self.get_run(run_id)
+        return self.get_run(run_id)
+
+    def update_run_progress(
+        self,
+        run_id: str,
+        *,
+        progress: dict,
+        stall_count: int,
+    ) -> dict:
+        if type(stall_count) is not int or stall_count < 0:
+            raise ValueError("stall_count must be a non-negative integer")
+        with self.store.transaction() as connection:
+            row = connection.execute(
+                "SELECT progress_json, stall_count FROM orchestrator_runs "
+                "WHERE run_id = ?", (run_id,),
+            ).fetchone()
+            if row is None:
+                raise StateConflict("run not found")
+            serialized = _json(progress, limit=32_000)
+            if row[0] != serialized or row[1] != stall_count:
+                connection.execute(
+                    "UPDATE orchestrator_runs SET progress_json = ?, stall_count = ?, "
+                    "updated_at = ? WHERE run_id = ?",
+                    (serialized, stall_count, _now(), run_id),
+                )
         return self.get_run(run_id)
 
     def update_run_policy(
@@ -482,27 +589,28 @@ class OrchestratorStore:
         return self._worker(row)
 
     def find_worker_session(
-        self, run_id: str, item_id: str, statuses: Iterable[str] | None = None,
+        self, run_id: str, item_id: str | None, statuses: Iterable[str] | None = None,
     ) -> dict | None:
         status_values = list(statuses or [])
+        where = ["run_id = ?"]
+        params = [run_id]
+        if item_id is None:
+            where.append("worktree_id = ''")
+        else:
+            where.append("item_id = ?")
+            params.append(item_id)
+        if status_values:
+            placeholders = ",".join("?" for _ in status_values)
+            where.append(f"status IN ({placeholders})")
+            params.extend(status_values)
+        conditions = " AND ".join(where)
         with self.store.transaction() as connection:
-            if status_values:
-                placeholders = ",".join("?" for _ in status_values)
-                row = connection.execute(
-                    "SELECT worker_id, run_id, item_id, source, adapter, session_id, model_id, "
-                    "worktree_id, status, last_seen_at, created_at, updated_at "
-                    f"FROM worker_sessions WHERE run_id = ? AND item_id = ? "
-                    f"AND status IN ({placeholders}) ORDER BY updated_at DESC LIMIT 1",
-                    [run_id, item_id, *status_values],
-                ).fetchone()
-            else:
-                row = connection.execute(
-                    "SELECT worker_id, run_id, item_id, source, adapter, session_id, model_id, "
-                    "worktree_id, status, last_seen_at, created_at, updated_at "
-                    "FROM worker_sessions WHERE run_id = ? AND item_id = ? "
-                    "ORDER BY updated_at DESC LIMIT 1",
-                    (run_id, item_id),
-                ).fetchone()
+            row = connection.execute(
+                "SELECT worker_id, run_id, item_id, source, adapter, session_id, model_id, "
+                "worktree_id, status, last_seen_at, created_at, updated_at "
+                f"FROM worker_sessions WHERE {conditions} ORDER BY updated_at DESC LIMIT 1",
+                params,
+            ).fetchone()
         return self._worker(row) if row is not None else None
 
     def update_worker_session(
@@ -682,11 +790,12 @@ class OrchestratorStore:
         reason: str = "",
     ) -> tuple[dict, bool]:
         idempotency_key = _required_text(idempotency_key, "idempotency_key", 400)
+        resource_values = list(resources or [])
         with self.store.transaction() as connection:
             existing = connection.execute(
                 "SELECT attempt_id, run_id, item_id, worker_id, source, session_id, "
                 "idempotency_key, status, turn_id, attempt_number, resources_json, reason, "
-                "result_json, created_at, updated_at FROM dispatch_attempts "
+                "result_json, dispatched_at, created_at, updated_at FROM dispatch_attempts "
                 "WHERE idempotency_key = ?", (idempotency_key,),
             ).fetchone()
             if existing is not None:
@@ -697,6 +806,9 @@ class OrchestratorStore:
             ).fetchone()
             if active is not None:
                 raise DispatchConflict("item already has an active dispatch attempt")
+            for resource in resource_values:
+                if resource.startswith("checkout:") and self._checkout_busy(connection, resource):
+                    raise DispatchConflict("another Worker is using the project directory")
             if attempt_number is None:
                 row = connection.execute(
                     "SELECT COALESCE(MAX(attempt_number), 0) FROM dispatch_attempts "
@@ -708,21 +820,36 @@ class OrchestratorStore:
             attempt_id = "attempt-" + uuid.uuid4().hex
             now = _now()
             connection.execute(
-                "INSERT INTO dispatch_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO dispatch_attempts (attempt_id, run_id, item_id, worker_id, "
+                "source, session_id, idempotency_key, status, turn_id, attempt_number, "
+                "resources_json, reason, result_json, dispatched_at, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     attempt_id, _required_text(run_id, "run_id"), _required_text(item_id, "item_id"),
                     worker_id, source, session_id, idempotency_key, "reserved", "",
-                    attempt_number, _json(list(resources or [])), reason, "{}", now, now,
+                    attempt_number, _json(resource_values), reason, "{}", "", now, now,
                 ),
             )
         return self.get_dispatch(attempt_id), True
+
+    @staticmethod
+    def _checkout_busy(connection: sqlite3.Connection, resource: str) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM dispatch_attempts, json_each(resources_json) "
+            "WHERE json_each.value = ? AND status IN "
+            "('reserved','sent','started','result_ready') LIMIT 1", (resource,),
+        ).fetchone() is not None
+
+    def checkout_busy(self, checkout: str) -> bool:
+        with self.store.transaction() as connection:
+            return self._checkout_busy(connection, f"checkout:{checkout}")
 
     def get_dispatch(self, attempt_id: str) -> dict:
         with self.store.transaction() as connection:
             row = connection.execute(
                 "SELECT attempt_id, run_id, item_id, worker_id, source, session_id, "
                 "idempotency_key, status, turn_id, attempt_number, resources_json, reason, "
-                "result_json, created_at, updated_at FROM dispatch_attempts "
+                "result_json, dispatched_at, created_at, updated_at FROM dispatch_attempts "
                 "WHERE attempt_id = ?", (attempt_id,),
             ).fetchone()
         if row is None:
@@ -757,7 +884,7 @@ class OrchestratorStore:
             rows = connection.execute(
                 "SELECT attempt_id, run_id, item_id, worker_id, source, session_id, "
                 "idempotency_key, status, turn_id, attempt_number, resources_json, reason, "
-                "result_json, created_at, updated_at FROM dispatch_attempts "
+                "result_json, dispatched_at, created_at, updated_at FROM dispatch_attempts "
                 "WHERE run_id = ? ORDER BY created_at, attempt_number, attempt_id", (run_id,),
             ).fetchall()
         return [self._attempt(row) for row in rows]
@@ -785,6 +912,28 @@ class OrchestratorStore:
                 attempts.append(attempt)
         return attempts
 
+    def cancel_active_attempts(self, run_id: str, reason: str = "") -> list[dict]:
+        """Stop observing live attempts when the operator cancels the run."""
+        now = _now()
+        with self.store.transaction() as connection:
+            rows = connection.execute(
+                "SELECT attempt_id FROM dispatch_attempts WHERE run_id = ? "
+                "AND status IN ('reserved', 'sent', 'started', 'result_ready')",
+                (run_id,),
+            ).fetchall()
+            for (attempt_id,) in rows:
+                connection.execute(
+                    "UPDATE dispatch_attempts SET status = 'cancelled', reason = ?, "
+                    "updated_at = ? WHERE attempt_id = ?",
+                    (reason[:2000], now, attempt_id),
+                )
+            connection.execute(
+                "UPDATE worker_sessions SET status = 'cancelled', updated_at = ? "
+                "WHERE run_id = ? AND status IN ('running', 'result_ready')",
+                (now, run_id),
+            )
+        return [self.get_dispatch(attempt_id) for (attempt_id,) in rows]
+
     def observe_dispatch(
         self,
         attempt_id: str,
@@ -799,23 +948,31 @@ class OrchestratorStore:
         unchanged = False
         with self.store.transaction() as connection:
             row = connection.execute(
-                "SELECT status, turn_id, reason, result_json FROM dispatch_attempts "
+                "SELECT status, turn_id, reason, result_json, dispatched_at, updated_at "
+                "FROM dispatch_attempts "
                 "WHERE attempt_id = ?", (attempt_id,),
             ).fetchone()
             if row is None:
                 raise StateConflict("dispatch attempt not found")
             current = row[0]
+            dispatched_at = row[4]
             if current == status:
                 unchanged = True
                 update_turn = row[1] if turn_id is None else turn_id
                 update_reason = reason or row[2]
                 update_result = row[3] if result is None else _json(result)
+                if status == "sent" and not row[4]:
+                    dispatched_at = _now()
                 if (update_turn != row[1] or update_reason != row[2]
-                        or update_result != row[3]):
+                        or update_result != row[3] or dispatched_at != row[4]):
                     connection.execute(
                         "UPDATE dispatch_attempts SET turn_id = ?, reason = ?, "
-                        "result_json = ?, updated_at = ? WHERE attempt_id = ?",
-                        (update_turn, update_reason, update_result, _now(), attempt_id),
+                        "result_json = ?, dispatched_at = ?, updated_at = ? "
+                        "WHERE attempt_id = ?",
+                        (
+                            update_turn, update_reason, update_result, dispatched_at,
+                            _now(), attempt_id,
+                        ),
                     )
             elif status not in ATTEMPT_TRANSITIONS.get(current, set()):
                 raise StateConflict(f"invalid dispatch transition: {current} -> {status}")
@@ -823,10 +980,15 @@ class OrchestratorStore:
                 update_turn = row[1] if turn_id is None else turn_id
                 update_reason = reason or row[2]
                 update_result = row[3] if result is None else _json(result)
+                if status == "sent" and not row[4]:
+                    dispatched_at = _now()
                 connection.execute(
                     "UPDATE dispatch_attempts SET status = ?, turn_id = ?, reason = ?, "
-                    "result_json = ?, updated_at = ? WHERE attempt_id = ?",
-                    (status, update_turn, update_reason, update_result, _now(), attempt_id),
+                    "result_json = ?, dispatched_at = ?, updated_at = ? WHERE attempt_id = ?",
+                    (
+                        status, update_turn, update_reason, update_result,
+                        dispatched_at, _now(), attempt_id,
+                    ),
                 )
         if unchanged:
             return self.get_dispatch(attempt_id)
@@ -938,6 +1100,60 @@ class OrchestratorStore:
                 ),
             )
             event_id = int(cursor.lastrowid)
+            row = connection.execute(
+                "SELECT event_id, run_id, worktree_id, item_id, event_type, source_ref, "
+                "payload_json, created_at FROM orchestrator_events WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+        return self._event(row)
+
+    def record_event_once(
+        self,
+        run_id: str,
+        event_type: str,
+        *,
+        request_id: str,
+        worktree_id: str = "",
+        item_id: str = "",
+        source_ref: str = "",
+        payload: dict | None = None,
+    ) -> dict:
+        """Insert a stage event once for a run/request pair."""
+        marker = ":".join((run_id, event_type, request_id))
+        marker_kind = hashlib.sha256(
+            json.dumps("orchestrator_event_once").encode()
+        ).hexdigest()
+        marker_identity = hashlib.sha256(
+            json.dumps(["orchestrator_event_once", marker], ensure_ascii=False).encode()
+        ).hexdigest()
+        now = _now()
+        with self.store.transaction() as connection:
+            existing = connection.execute(
+                "SELECT document FROM records WHERE identity = ?", (marker_identity,),
+            ).fetchone()
+            if existing is not None:
+                event_id = json.loads(existing[0]).get("event_id")
+                row = connection.execute(
+                    "SELECT event_id, run_id, worktree_id, item_id, event_type, "
+                    "source_ref, payload_json, created_at FROM orchestrator_events "
+                    "WHERE event_id = ?", (event_id,),
+                ).fetchone()
+                if row is not None:
+                    return self._event(row)
+            cursor = connection.execute(
+                "INSERT INTO orchestrator_events "
+                "(run_id, worktree_id, item_id, event_type, source_ref, payload_json, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (
+                    run_id, worktree_id, item_id, _required_text(event_type, "event_type"),
+                    source_ref, _json(payload or {}, limit=32_000), now,
+                ),
+            )
+            event_id = int(cursor.lastrowid)
+            connection.execute(
+                "INSERT INTO records VALUES (?, ?, ?)",
+                (marker_identity, marker_kind, json.dumps({"event_id": event_id})),
+            )
             row = connection.execute(
                 "SELECT event_id, run_id, worktree_id, item_id, event_type, source_ref, "
                 "payload_json, created_at FROM orchestrator_events WHERE event_id = ?",

@@ -121,6 +121,26 @@ class ContinuationStore:
             replacement = indexed.get(task["id"])
             if replacement is None:
                 raise ValueError("Stored tasks must be retained")
+            for field in (
+                "stage_gate", "stage_gate_history", "stage_entry", "stage_history",
+                "stage_graph_version", "plan_revision", "plan_revisions",
+            ):
+                if field in task and field not in replacement:
+                    raise ValueError(f"Stored task field must be retained: {field}")
+            for history_field in (
+                "stage_history", "stage_gate_history", "plan_revisions",
+            ):
+                if history_field in task:
+                    old_history = task.get(history_field, [])
+                    new_history = replacement.get(history_field, [])
+                    if any(value not in new_history for value in old_history):
+                        raise ValueError(f"Stored {history_field} must be retained")
+            old_revision = task.get("plan_revision", 0)
+            new_revision = replacement.get("plan_revision", 0)
+            if type(old_revision) is int and (
+                type(new_revision) is not int or new_revision < old_revision
+            ):
+                raise ValueError("Stored plan revision must not decrease")
             retained = {item["id"]: item for item in replacement.get("items", [])}
             for item in task.get("items", []):
                 updated = retained.get(item["id"])
@@ -131,6 +151,14 @@ class ContinuationStore:
                 for field in ("evidence", "history"):
                     if any(value not in updated.get(field, []) for value in item.get(field, [])):
                         raise ValueError("Stored item evidence and history must be retained")
+                if "added_plan_revision" in item:
+                    if updated.get("added_plan_revision") != item["added_plan_revision"]:
+                        raise ValueError("Stored item added revision must not change")
+                if "last_plan_revision" in item:
+                    old = item["last_plan_revision"]
+                    new = updated.get("last_plan_revision", 0)
+                    if type(old) is int and (type(new) is not int or new < old):
+                        raise ValueError("Stored item last revision must not decrease")
 
     def save(
         self, scope: tuple[str, ...], session_id: str, document: dict,

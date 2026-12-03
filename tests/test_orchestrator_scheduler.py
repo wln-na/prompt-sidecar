@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
@@ -18,7 +19,7 @@ from orchestrator_store import OrchestratorStore
 SCOPE = ("codex", "/private/repo")
 ANCHOR = {
     "turn_id": "turn-one",
-    "user_request": "Implement A and B.",
+    "user_request": "Implementation complete. Verification passed. Implement A and B.",
     "final_result": "No implementation has started.",
 }
 
@@ -51,9 +52,13 @@ class FakeDispatcher:
             "attempt_id": attempt["attempt_id"], "worker": worker,
         })
         status = self.send_status
+        number = attempt["attempt_number"]
         return {
             "status": status,
-            "turn_id": "turn-" + str(attempt["attempt_number"]),
+            "turn_id": "turn-" + str(number),
+            "request_text": "envelope-" + str(number),
+            "sent_turn_id": "queue-" + str(number),
+            "client_user_message_id": "client-" + str(number),
             "reason": "simulated send" if status != "sent" else "",
         }
 
@@ -89,6 +94,7 @@ class OrchestratorSchedulerTests(unittest.TestCase):
             "goal": "Implement A and B.",
             "goal_basis": "explicit",
             "stage": "implementation",
+            "stage_quote": "Implementation complete.",
             "stage_status": "in_progress",
             "items": [
                 {
@@ -192,6 +198,122 @@ class OrchestratorSchedulerTests(unittest.TestCase):
         self.assertEqual(len(self.dispatcher.sends), 1)
         events = self.store.list_events("run-one")
         self.assertTrue(any(event["event_type"] == "dispatch_exception" for event in events))
+        self.assertEqual(self.store.get_run("run-one")["status"], "waiting_user")
+        self.assertEqual(
+            self.store.get_run("run-one")["wait_code"], "ambiguous_dispatch",
+        )
+        exception_count = sum(
+            event["event_type"] == "dispatch_exception" for event in events
+        )
+        scheduler.tick(run_id="run-one")
+        repeated = self.store.list_events("run-one")
+        self.assertEqual(sum(
+            event["event_type"] == "dispatch_exception" for event in repeated
+        ), exception_count)
+        item_id = active_task(self.plans.get(SCOPE, "session-one"))["items"][0]["id"]
+        abandoned = scheduler.abandon(
+            "run-one", item_id, reason="operator abandoned ambiguous dispatch",
+        )
+        self.assertEqual(abandoned["status"], "cancelled")
+        self.assertEqual(
+            self.store.get_run("run-one")["wait_code"], "attempt_abandoned",
+        )
+        task = active_task(self.plans.get(SCOPE, "session-one"))
+        self.assertEqual(task["items"][0]["status"], "pending")
+        self.dispatcher.send_status = "sent"
+        retried = scheduler.retry(
+            "run-one", item_id, reason="operator explicitly resends",
+        )
+        self.assertEqual(retried["status"], "sent")
+        self.assertEqual(len(self.dispatcher.sends), 2)
+
+    def test_item_approval_resumes_waiting_run_and_dispatches(self) -> None:
+        ledger = self.plans.reconcile(
+            SCOPE,
+            "session-one",
+            {
+                "task_relation": "same",
+                "goal": "Approve a bounded high-risk action",
+                "stage": "implementation",
+                "stage_status": "in_progress",
+                "stage_quote": "Implementation complete.",
+                "items": [{
+                    "key": "rewrite",
+                    "title": "执行历史重写",
+                    "kind": "work",
+                    "stage": "implementation",
+                    "scope": "in_scope",
+                    "actions": ["rewrite", "push"],
+                    "source_quote": ANCHOR["user_request"],
+                    "completion_criteria": ["tests passed"],
+                }],
+            },
+            ANCHOR,
+            "rev-approval",
+            0,
+        )
+        task = active_task(ledger)
+        item = task["items"][0]
+        run = self.make_run(task)
+        scheduler = self.make_scheduler()
+
+        first = scheduler.tick(run_id=run["run_id"])
+        self.assertEqual(first.runs[0].dispatched, 0)
+        self.assertEqual(self.store.get_run(run["run_id"])["status"], "waiting_user")
+        self.assertEqual(
+            self.store.get_run(run["run_id"])["wait_code"], "approval_pending",
+        )
+
+        ledger = self.plans.update(
+            SCOPE,
+            "session-one",
+            expected_version=ledger["version"],
+            task_id=task["id"],
+            action="approve",
+            item_id=item["id"],
+            reason="用户批准具体历史重写范围",
+            risk_acknowledged=True,
+        )
+        self.assertEqual(
+            next(value for value in active_task(ledger)["items"] if value["id"] == item["id"])[
+                "approval_status"
+            ],
+            "approved",
+        )
+
+        resumed = scheduler.tick(run_id=run["run_id"])
+        self.assertEqual(resumed.runs[0].dispatched, 1)
+        self.assertEqual(len(self.dispatcher.sends), 1)
+        self.assertEqual(self.store.get_run(run["run_id"])["status"], "running")
+        self.assertEqual(self.store.get_run(run["run_id"])["wait_code"], "")
+
+    def test_awaiting_acceptance_stalls_after_three_zero_progress_ticks(self) -> None:
+        run = self.make_run(self.make_plan([("A", [], [])]))
+        scheduler = self.make_scheduler()
+        scheduler.tick(run_id=run["run_id"])
+        self.dispatcher.observe_status = "result_ready"
+        scheduler.tick(run_id=run["run_id"])
+        task = active_task(self.plans.get(SCOPE, "session-one"))
+        self.assertEqual(task["items"][0]["status"], "awaiting_acceptance")
+
+        for _ in range(3):
+            scheduler.tick(run_id=run["run_id"])
+
+        waited = self.store.get_run(run["run_id"])
+        self.assertEqual(waited["status"], "waiting_user")
+        self.assertEqual(waited["wait_code"], "awaiting_acceptance")
+        self.assertEqual(waited["stall_count"], 3)
+        events = self.store.list_events(run["run_id"])
+        self.assertEqual(
+            sum(event["event_type"] == "run_stalled" for event in events), 1,
+        )
+
+        scheduler.tick(run_id=run["run_id"])
+        self.assertEqual(
+            sum(event["event_type"] == "run_stalled"
+                for event in self.store.list_events(run["run_id"])),
+            1,
+        )
 
     def test_manual_retry_increments_attempt_and_records_reason(self) -> None:
         self.dispatcher.send_status = "unknown"
@@ -205,7 +327,24 @@ class OrchestratorSchedulerTests(unittest.TestCase):
         self.assertEqual(retried["attempt_number"], 2)
         self.assertEqual(retried["reason"], "operator approved retry")
         self.assertEqual(retried["status"], "sent")
+        self.assertEqual(retried["result"]["sent_turn_id"], "queue-2")
+        self.assertEqual(retried["result"]["client_user_message_id"], "client-2")
         self.assertEqual(len(self.dispatcher.sends), 2)
+
+    def test_unknown_observation_preserves_retry_correlation_metadata(self) -> None:
+        self.dispatcher.send_status = "unknown"
+        run = self.make_run(self.make_plan([("A", [], [])]))
+        scheduler = self.make_scheduler()
+        scheduler.tick(run_id=run["run_id"])
+        self.dispatcher.send_status = "sent"
+        item_id = active_task(self.plans.get(SCOPE, "session-one"))["items"][0]["id"]
+        retried = scheduler.retry(run_id="run-one", item_id=item_id, reason="retry")
+        self.dispatcher.observe_status = "unknown"
+        scheduler.tick(run_id="run-one")
+        attempt = self.store.get_dispatch(retried["attempt_id"])
+        self.assertEqual(attempt["status"], "unknown")
+        self.assertEqual(attempt["result"]["sent_turn_id"], "queue-2")
+        self.assertEqual(attempt["result"]["client_user_message_id"], "client-2")
 
     def test_restart_observes_sent_attempt_without_resending(self) -> None:
         run = self.make_run(self.make_plan([("A", [], [])]))
@@ -216,9 +355,58 @@ class OrchestratorSchedulerTests(unittest.TestCase):
         self.assertEqual(result.runs[0].observed, 1)
         self.assertEqual(len(self.dispatcher.sends), 1)
 
+    def test_tick_result_surfaces_no_progress_without_waiting_three_ticks(self) -> None:
+        run = self.make_run(self.make_plan([("A", [], [])]))
+        scheduler = self.make_scheduler()
+        first = scheduler.tick(run_id=run["run_id"])
+        second = scheduler.tick(run_id=run["run_id"])
+        third = scheduler.tick(run_id=run["run_id"])
+        self.assertTrue(first.progress)
+        self.assertFalse(first.stalled)
+        self.assertTrue(second.progress)
+        self.assertTrue(third.runs[0].progress is False)
+        self.assertTrue(third.runs[0].stalled)
+        self.assertFalse(third.progress)
+        self.assertTrue(third.stalled)
+
+    def test_sent_attempt_stale_timeout_enters_ambiguous_wait(self) -> None:
+        run = self.make_run(self.make_plan([("A", [], [])]))
+        self.store.update_run_policy(
+            run["run_id"], patch={"attempt_stale_seconds": 60},
+            allowed_statuses={"running"},
+        )
+        scheduler = self.make_scheduler()
+        scheduler.tick(run_id=run["run_id"])
+        attempt = self.store.list_attempts(run["run_id"])[0]
+        old = (datetime.now(timezone.utc) - timedelta(seconds=61)).isoformat()
+        with self.continuation.transaction() as connection:
+            connection.execute(
+                "UPDATE dispatch_attempts SET dispatched_at = ? WHERE attempt_id = ?",
+                (old, attempt["attempt_id"]),
+            )
+
+        result = scheduler.tick(run_id=run["run_id"])
+
+        self.assertEqual(result.runs[0].exceptions, 1)
+        self.assertEqual(
+            self.store.get_dispatch(attempt["attempt_id"])["status"], "unknown",
+        )
+        self.assertEqual(self.store.get_run(run["run_id"])["status"], "waiting_user")
+        self.assertEqual(self.store.get_run(run["run_id"])["wait_code"], "ambiguous_dispatch")
+        self.assertTrue(any(
+            event["event_type"] == "attempt_stale"
+            for event in self.store.list_events(run["run_id"])
+        ))
+        self.assertEqual(self.dispatcher.observations, [])
+
     def test_unknown_attempt_with_submission_evidence_is_reconciled_without_resending(self) -> None:
         run = self.make_run(self.make_plan([("A", [], [])]))
-        item = active_task(self.plans.get(SCOPE, "session-one"))["items"][0]
+        task = active_task(self.plans.get(SCOPE, "session-one"))
+        item = task["items"][0]
+        self.plans.transition(
+            SCOPE, "session-one", task_id=task["id"], item_id=item["id"],
+            status="in_progress",
+        )
         attempt = self.store.claim_dispatch(
             run_id="run-one", item_id=item["id"], idempotency_key="late-correlation",
         )
@@ -235,12 +423,31 @@ class OrchestratorSchedulerTests(unittest.TestCase):
             attempt["attempt_id"], "unknown",
             result={"request_text": "task envelope", "sent_turn_id": "queue-one"},
         )
+        self.dispatcher.observe_status = "unknown"
         result = self.make_scheduler().tick(run_id=run["run_id"])
         self.assertEqual(result.runs[0].observed, 1)
         self.assertEqual(self.dispatcher.sends, [])
         self.assertEqual(
-            self.store.get_dispatch(attempt["attempt_id"])["status"], "started",
+            self.store.get_dispatch(attempt["attempt_id"])["status"], "unknown",
         )
+        self.assertEqual(self.store.get_run(run["run_id"])["status"], "waiting_user")
+        self.dispatcher.observe_status = "result_ready"
+        self.dispatcher.completed = True
+        late = self.make_scheduler().tick(run_id=run["run_id"])
+        self.assertEqual(late.runs[0].observed, 1)
+        self.assertEqual(self.dispatcher.sends, [])
+        self.assertEqual(
+            self.store.get_dispatch(attempt["attempt_id"])["status"], "accepted",
+        )
+        task = active_task(self.plans.get(SCOPE, "session-one"))
+        self.assertEqual(task["items"][0]["status"], "completed")
+        self.assertEqual(
+            self.store.get_run(run["run_id"])["status"], "waiting_stage_plan",
+        )
+        self.assertEqual(sum(
+            event["event_type"] == "result_accepted"
+            for event in self.store.list_events(run["run_id"])
+        ), 1)
 
     def test_unbound_reserved_retry_is_not_preempted_by_background_observation(self) -> None:
         run = self.make_run(self.make_plan([("A", [], [])]))
@@ -301,6 +508,7 @@ class OrchestratorSchedulerTests(unittest.TestCase):
         proposal = {
             "task_relation": "same", "goal": "Verify then optionally fix",
             "goal_basis": "explicit", "stage": "verification",
+            "stage_quote": "Verification passed.",
             "items": [
                 {
                     "key": "verify", "title": "Verify", "kind": "verification",

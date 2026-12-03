@@ -9,6 +9,7 @@ const app = fs.readFileSync(appPath, "utf8");
 const sessionModelModule = require("../frontend/modules/session_model.js");
 const settingsModelModule = require("../frontend/modules/settings_model.js");
 const planModelModule = require("../frontend/modules/plan_model.js");
+const planGraphModule = require("../frontend/modules/plan_graph.js");
 const html = fs.readFileSync(path.join(__dirname, "../frontend/index.html"), "utf8");
 const styles = fs.readFileSync(path.join(__dirname, "../frontend/styles.css"), "utf8");
 
@@ -49,6 +50,7 @@ function element(initialClasses = "") {
     // Real DOM clears rendered children when innerHTML is reassigned.
     let inner = "";
     Object.defineProperty(node, "innerHTML", {
+        configurable: true,
         get() { return inner; },
         set(value) {
             inner = String(value);
@@ -80,6 +82,38 @@ function promptConfigFixture() {
             general_preferences: "builtin",
             defaults: { mode: "builtin", style: "builtin", output_structure: "builtin" },
         },
+    };
+}
+
+function draftAnalysisFixture(overrides = {}) {
+    return {
+        status: "ready",
+        input_type: "feature_request",
+        analysis_mode: "structured_extraction",
+        task_goal: {
+            status: "explicit",
+            items: [{ text: "展示结构化草稿分析", source: "draft", evidence: "草稿分析" }],
+        },
+        context: {
+            status: "explicit",
+            items: [{ text: "保留本地单用户边界", source: "context" }],
+        },
+        constraints: {
+            status: "inferred",
+            items: [{ text: "不新增后端 API", source: "inferred" }],
+        },
+        expected_output: {
+            status: "explicit",
+            items: [{ text: "可折叠的分析区域", source: "draft" }],
+        },
+        acceptance_criteria: {
+            status: "explicit",
+            items: [{ text: "ready 和 unavailable 都有清晰展示", source: "draft" }],
+        },
+        missing_fields: [],
+        open_questions: [],
+        assumptions: [],
+        ...overrides,
     };
 }
 
@@ -208,6 +242,8 @@ async function harness({
     extraRoutes = [],
     clipboard,
     execCommand,
+    promptValue = "仅重写 dev 分支并强制推送 origin/dev；先备份仓库",
+    confirmValue = true,
 } = {}) {
     const elements = new Map();
     for (const match of html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
@@ -217,6 +253,13 @@ async function harness({
         node.hidden = /\bhidden\b/.test(match[0]);
         elements.set(`#${match[1]}`, node);
     }
+    Object.defineProperty(elements.get("#next-step-plan-content"), "innerHTML", {
+        get() {
+            // The plan contains separate render targets around a persistent graph scroller.
+            return ["#next-step-plan-task", "#next-step-plan-graph-scroll", "#next-step-plan-items"]
+                .map((selector) => elements.get(selector).innerHTML).join("");
+        },
+    });
     const modes = ["quick", "structured", "agent", "system", "review"].map((mode) => {
         const node = element(mode === "quick" ? "mode active" : "mode");
         node.dataset.mode = mode;
@@ -298,6 +341,7 @@ async function harness({
         PromptSidecarSessionModel: sessionModelModule,
         PromptSidecarSettingsModel: settingsModelModule,
         PromptSidecarPlanModel: planModelModule,
+        PromptSidecarPlanGraph: planGraphModule,
         navigator: { clipboard },
         document: {
             querySelector: (selector) => elements.get(selector) || null,
@@ -316,6 +360,8 @@ async function harness({
             },
             addEventListener: (...args) => windowEvents.addEventListener(...args),
             clearTimeout: (id) => timers.delete(id),
+            prompt: () => promptValue,
+            confirm: () => confirmValue,
         },
         history: {
             replaceState(_state, _title, url) { location.href = new URL(url, location).href; },
@@ -1004,6 +1050,178 @@ test("desktop prompt fill reports awaiting manual submit instead of sent", async
     assert.equal(h.elements.get("#status-badge").textContent, "已填入待发送");
     assert.match(h.elements.get("#send-feedback").textContent, /请在 App 内确认后按回车发送/);
     assert.doesNotMatch(h.elements.get("#send-feedback").textContent, /已发送到当前会话/);
+});
+
+test("draft analysis stays inside the draft column and does not consume output space", () => {
+    const draftColumn = html.indexOf('id="draft-column"');
+    const advancedOptions = html.indexOf('class="advanced-options"');
+    const draftAnalysis = html.indexOf('id="draft-analysis"');
+    const polishButton = html.indexOf('id="polish-button"');
+    const outputColumn = html.indexOf('id="output-column"');
+
+    assert.ok(draftColumn < advancedOptions);
+    assert.ok(advancedOptions < polishButton);
+    assert.ok(polishButton < draftAnalysis);
+    assert.ok(draftAnalysis < outputColumn);
+});
+
+test("draft analysis renders input type, five fields, statuses and sources", async () => {
+    const h = await harness();
+    h.routes.set("POST /api/polish", () => ({
+        ok: true,
+        polished: "润色后的提示词",
+        draft_analysis: draftAnalysisFixture(),
+        elapsed_ms: 12,
+    }));
+    h.elements.get("#draft").value = "实现草稿分析面板";
+    await h.click("#polish-button");
+
+    const panel = h.elements.get("#draft-analysis");
+    const body = h.elements.get("#draft-analysis-body").innerHTML;
+    assert.equal(panel.hidden, false);
+    assert.equal(panel.classList.contains("hidden"), false);
+    assert.equal(panel.open, true);
+    assert.match(h.elements.get("#draft-analysis-summary").textContent, /功能需求/);
+    assert.match(body, /feature_request/);
+    for (const label of ["任务目标", "上下文", "约束条件", "期望产出", "验收标准"]) {
+        assert.match(body, new RegExp(label));
+    }
+    assert.match(body, /draft-analysis-status explicit/);
+    assert.match(body, /draft-analysis-status inferred/);
+    assert.match(body, /来源 · 草稿/);
+    assert.match(body, /来源 · 上下文/);
+    assert.match(body, /来源 · 推断/);
+    assert.doesNotMatch(body, /data-analysis-group=/);
+    assert.equal(h.elements.get("#send-button").disabled, false);
+    assert.equal(h.elements.get("#copy-button").disabled, false);
+
+    await h.click("#restore-button");
+    assert.equal(panel.hidden, true);
+    assert.equal(panel.classList.contains("hidden"), true);
+    assert.equal(h.elements.get("#draft-analysis-body").innerHTML, "");
+});
+
+test("draft analysis separates missing fields, open questions and assumptions", async () => {
+    const h = await harness();
+    h.routes.set("POST /api/polish", () => ({
+        ok: true,
+        polished: "润色后的提示词",
+        draft_analysis: draftAnalysisFixture({
+            acceptance_criteria: { status: "missing", items: [] },
+            missing_fields: ["acceptance_criteria"],
+            open_questions: ["是否需要持久化分析结果？"],
+            assumptions: ["默认分析只对应当前草稿。"],
+        }),
+    }));
+    h.elements.get("#draft").value = "只实现当前范围";
+    await h.click("#polish-button");
+
+    const body = h.elements.get("#draft-analysis-body").innerHTML;
+    assert.match(body, /data-analysis-group="missing_fields"/);
+    assert.match(body, /data-analysis-group="open_questions"/);
+    assert.match(body, /data-analysis-group="assumptions"/);
+    assert.match(body, /验收标准/);
+    assert.match(body, /是否需要持久化分析结果/);
+    assert.match(body, /默认分析只对应当前草稿/);
+    assert.match(body, /不是用户已确认的事实/);
+});
+
+test("unavailable draft analysis is non-blocking and keeps the polished result usable", async () => {
+    const h = await harness();
+    h.routes.set("POST /api/polish", () => ({
+        ok: true,
+        polished: "仍可发送的润色结果",
+        draft_analysis: {
+            status: "unavailable",
+            input_type: "unknown",
+            reason: "模型只返回了纯文本",
+        },
+    }));
+    h.elements.get("#draft").value = "旧格式草稿";
+    await h.click("#polish-button");
+
+    const panel = h.elements.get("#draft-analysis");
+    const body = h.elements.get("#draft-analysis-body").innerHTML;
+    assert.equal(panel.hidden, false);
+    assert.equal(panel.classList.contains("hidden"), false);
+    assert.equal(panel.open, true);
+    assert.match(body, /本次未返回结构化草稿分析/);
+    assert.match(body, /仍可继续编辑、复制或发送/);
+    assert.match(body, /模型只返回了纯文本/);
+    assert.equal(h.elements.get("#result").value, "仍可发送的润色结果");
+    assert.equal(h.elements.get("#send-button").disabled, false);
+    assert.equal(h.elements.get("#copy-button").disabled, false);
+});
+
+test("late draft analysis stays hidden after a newer draft invalidates it", async () => {
+    const h = await harness();
+    h.routes.set("POST /api/polish", () => ({
+        ok: true,
+        polished: "第一版结果",
+        draft_analysis: draftAnalysisFixture(),
+    }));
+    h.elements.get("#draft").value = "第一版草稿";
+    await h.click("#polish-button");
+    const panel = h.elements.get("#draft-analysis");
+    assert.equal(panel.hidden, false);
+
+    const late = deferred();
+    h.routes.set("POST /api/polish", () => late.promise);
+    const pending = h.click("#polish-button");
+    assert.equal(panel.hidden, true);
+
+    h.elements.get("#draft").value = "第二版草稿";
+    await h.elements.get("#draft").dispatchEvent({ type: "input" });
+    late.resolve({
+        ok: true,
+        polished: "旧草稿的迟到结果",
+        draft_analysis: draftAnalysisFixture(),
+    });
+    await pending;
+
+    assert.equal(h.run("state.result"), "第一版结果");
+    assert.equal(h.elements.get("#result").value, "第一版结果");
+    assert.equal(h.elements.get("#status-badge").textContent, "已生成");
+    assert.equal(panel.hidden, true);
+    assert.equal(panel.classList.contains("hidden"), true);
+    assert.equal(h.elements.get("#draft-analysis-body").innerHTML, "");
+});
+
+test("draft analysis is cleared on new polish, draft edits and session switches", async () => {
+    const h = await harness();
+    h.routes.set("POST /api/polish", () => ({
+        ok: true,
+        polished: "第一版结果",
+        draft_analysis: draftAnalysisFixture(),
+    }));
+    h.elements.get("#draft").value = "第一版草稿";
+    await h.click("#polish-button");
+    const panel = h.elements.get("#draft-analysis");
+    assert.equal(panel.hidden, false);
+    assert.equal(panel.classList.contains("hidden"), false);
+
+    const late = deferred();
+    h.routes.set("POST /api/polish", () => late.promise);
+    const pending = h.click("#polish-button");
+    assert.equal(panel.hidden, true);
+    assert.equal(panel.classList.contains("hidden"), true);
+    assert.equal(panel.open, false);
+
+    h.elements.get("#draft").value = "第二版草稿";
+    await h.elements.get("#draft").dispatchEvent({ type: "input" });
+    assert.equal(panel.hidden, true);
+
+    await h.run('bindSession("codex", "session-two")');
+    assert.equal(panel.hidden, true);
+    late.resolve({
+        ok: true,
+        polished: "迟到结果",
+        draft_analysis: draftAnalysisFixture(),
+    });
+    await pending;
+    assert.equal(panel.hidden, true);
+    assert.equal(h.elements.get("#draft-analysis-body").innerHTML, "");
+    assert.equal(h.run("state.result"), "");
 });
 
 test("polish uses the standalone payload and keeps results editable without sending", async () => {
@@ -1814,7 +2032,7 @@ test("send feedback persists inline and clears with new output or binding", asyn
     }));
     h.run('setResult("待发送提示词")');
     await h.click("#send-button");
-    assert.equal(feedback.textContent, "已发送到当前会话 · queue-123");
+    assert.equal(feedback.textContent, "已加入目标会话队列，尚未确认开始执行 · 回执 queue-123");
     assert.equal(feedback.dataset.status, "success");
     assert.equal(feedback.classList.contains("hidden"), false);
     assert.equal(h.elements.get("#toast").classList.contains("visible"), false);
@@ -1827,6 +2045,45 @@ test("send feedback persists inline and clears with new output or binding", asyn
     await h.run('bindSession("codex", "session-two")');
     assert.equal(feedback.textContent, "");
     assert.equal(feedback.classList.contains("hidden"), true);
+});
+
+test("Codex resume warning keeps the queued receipt without claiming delivery", async () => {
+    const h = await harness();
+    h.routes.set("POST /api/send", () => ({
+        ok: true, accepted: true, mode: "queue", delivery: "queued", queue_id: "queue-123",
+        resumed: false, resume_warning: "Warning: message was queued, but could not resume thread",
+    }));
+    h.run('setResult("待发送提示词")');
+    await h.click("#send-button");
+    assert.equal(h.elements.get("#status-badge").textContent, "已排队，待唤醒");
+    const feedback = h.elements.get("#send-feedback");
+    assert.equal(feedback.dataset.status, "warning");
+    assert.match(feedback.textContent, /已排队.*未能唤醒.*勿重复发送.*queue-123/);
+    assert.doesNotMatch(feedback.textContent, /已发送到当前会话/);
+    assert.equal(h.requests("/api/send").length, 1);
+});
+
+test("queue receipt does not claim that a resumed session has started", async () => {
+    const h = await harness();
+    h.routes.set("POST /api/send", () => ({
+        ok: true, accepted: true, mode: "queue", delivery: "queued", queue_id: "queue-123",
+        resumed: true,
+    }));
+    h.run('setResult("待发送提示词")');
+    await h.click("#send-button");
+    assert.equal(h.elements.get("#status-badge").textContent, "已排队");
+    assert.match(h.elements.get("#send-feedback").textContent, /尚未确认开始执行/);
+});
+
+test("explicitly rejected bridge response never shows send success", async () => {
+    const h = await harness();
+    h.routes.set("POST /api/send", () => ({
+        ok: true, accepted: false, delivery: "rejected", stop_reason: "No queue receipt",
+    }));
+    h.run('setResult("待发送提示词")');
+    await h.click("#send-button");
+    assert.equal(h.elements.get("#send-feedback").dataset.status, "error");
+    assert.equal(h.elements.get("#send-feedback").textContent, "No queue receipt");
 });
 
 test("send shows verified session model on the target and hides policy-only model text", async () => {
@@ -2985,6 +3242,15 @@ function planningFixture(version = 1) {
     };
 }
 
+function autoDispatchPlanningFixture(version = 1) {
+    const plan = planningFixture(version);
+    const task = plan.tasks[0];
+    const item = task.items.find((entry) => entry.id === "item-b");
+    item.scope = "in_scope";
+    item.stage = task.stage;
+    return plan;
+}
+
 async function planningHarness(options = {}) {
     return harness({ ...options, extraRoutes: [
         ["GET /api/next-step/plan", () => ({ ok: true, plan: planningFixture() })],
@@ -3006,9 +3272,9 @@ test("plan restores with user scope, renders escaped evidence and never analyzes
     assert.match(rendered, /旧任务/);
     assert.match(rendered, /切换历史任务会恢复该任务；归档任务不会参与当前分析和推荐/);
     assert.match(rendered, /旧任务\s+· 已归档/);
-    assert.match(rendered, /完成条件/);
+    assert.match(rendered, /验收条件/);
     assert.match(rendered, /等待方案/);
-    assert.match(rendered, /模型推断/);
+    assert.match(rendered, /判断依据：模型推断/);
     assert.match(rendered, /✓ 验收通过/);
     assert.match(rendered, /验收证据/);
     assert.match(rendered, /验收人：alice/);
@@ -3020,7 +3286,9 @@ test("plan restores with user scope, renders escaped evidence and never analyzes
         rendered,
         /class="next-step-task-context"[\s\S]*?<summary>任务说明、依据与约束/,
     );
-    assert.match(rendered, /详情与完成条件/);
+    assert.match(rendered, /事项说明与验收条件/);
+    assert.match(rendered, /来源原文/);
+    assert.match(rendered, /已有证据/);
     assert.doesNotMatch(rendered, /<details[^>]*\sopen(?:\s|>)/);
     assert.equal(h.requests("/api/next-step").length, 0);
     assert.equal(h.requests("/api/send").length, 0);
@@ -3077,6 +3345,39 @@ test("plan detail sections stay open across orchestrator-driven rerenders", asyn
     h.run("renderNextStepPlan()");
     assert.equal(reads, 2);
     assert.equal(after.open, true);
+});
+
+test("plan graph keeps its viewport during an orchestrator update", async () => {
+    const plan = planningFixture();
+    plan.graph = {
+        task_id: "task-one", lanes: [], edges: [],
+        nodes: [{ id: "start", type: "start", state: "start", label: "开始" }],
+    };
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/next-step/plan", () => ({ ok: true, plan })],
+        ["GET /api/orchestrator/runs/graph-run", () => ({
+            run: { run_id: "graph-run", status: "running" },
+            task: plan.tasks[0], attempts: [], events: [], worktrees: [],
+        })],
+    ] });
+    const graph = h.elements.get("#next-step-plan-graph");
+    const scroller = h.elements.get("#next-step-plan-graph-scroll");
+    scroller.scrollLeft = 180;
+    assert.equal(graph.open, true);
+    h.run(`storageSet(orchestratorStorageKey(), "graph-run");
+        nextStepPlan.graph.nodes[0].label = "更新后的进度";`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    assert.match(scroller.innerHTML, /更新后的进度/);
+    assert.equal(scroller.scrollLeft, 180);
+
+    graph.open = false;
+    h.run("renderNextStepPlan()");
+    assert.equal(graph.open, false);
+    h.run(`nextStepPlan.active_task_id = "task-old";
+        nextStepPlan.graph.task_id = "task-old";
+        renderNextStepPlan();`);
+    assert.equal(graph.open, true);
+    assert.equal(scroller.scrollLeft, 0);
 });
 
 test("plan shows an explicit empty state when all current todos are terminal", async () => {
@@ -3189,6 +3490,7 @@ test("a new analysis replaces the active task and refreshes the task selector", 
 });
 
 test("plan items show the auto-dispatch worker session and failed dispatch reason", async () => {
+    const plan = autoDispatchPlanningFixture();
     const detail = {
         run: { run_id: "run-one", status: "running" },
         task: null,
@@ -3201,9 +3503,10 @@ test("plan items show the auto-dispatch worker session and failed dispatch reaso
         }],
         worktrees: [], events: [], plan_error: "",
     };
-    const h = await planningHarness({ extraRoutes: [[
-        "GET /api/orchestrator/runs/run-one", () => detail,
-    ]] });
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/next-step/plan", () => ({ ok: true, plan })],
+        ["GET /api/orchestrator/runs/run-one", () => detail],
+    ] });
     h.run(`window.localStorage.setItem(
         "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
     )`);
@@ -3217,9 +3520,10 @@ test("plan items show the auto-dispatch worker session and failed dispatch reaso
 });
 
 test("worker turn correlation failures are shown as result review rather than send failure", async () => {
+    const plan = autoDispatchPlanningFixture();
     const detail = {
         run: { run_id: "run-one", status: "running", policy: { auto_accept_l1: false } },
-        task: planningFixture().tasks[0],
+        task: plan.tasks[0],
         attempts: [{
             attempt_id: "attempt-one", run_id: "run-one", item_id: "item-b",
             source: "codex", session_id: "session-one", worker_id: "worker-one",
@@ -3229,9 +3533,10 @@ test("worker turn correlation failures are shown as result review rather than se
         }],
         worktrees: [], events: [], plan_error: "",
     };
-    const h = await planningHarness({ extraRoutes: [[
-        "GET /api/orchestrator/runs/run-one", () => detail,
-    ]] });
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/next-step/plan", () => ({ ok: true, plan })],
+        ["GET /api/orchestrator/runs/run-one", () => detail],
+    ] });
     h.run(`window.localStorage.setItem(
         "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
     )`);
@@ -3244,9 +3549,10 @@ test("worker turn correlation failures are shown as result review rather than se
 });
 
 test("delivered worker result failures are shown as acceptance failure", async () => {
+    const plan = autoDispatchPlanningFixture();
     const detail = {
         run: { run_id: "run-one", status: "running", policy: { auto_accept_l1: false } },
-        task: planningFixture().tasks[0],
+        task: plan.tasks[0],
         attempts: [{
             attempt_id: "attempt-one", run_id: "run-one", item_id: "item-b",
             source: "codex", session_id: "session-one", worker_id: "worker-one",
@@ -3257,9 +3563,10 @@ test("delivered worker result failures are shown as acceptance failure", async (
         }],
         worktrees: [], events: [], plan_error: "",
     };
-    const h = await planningHarness({ extraRoutes: [[
-        "GET /api/orchestrator/runs/run-one", () => detail,
-    ]] });
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/next-step/plan", () => ({ ok: true, plan })],
+        ["GET /api/orchestrator/runs/run-one", () => detail],
+    ] });
     h.run(`window.localStorage.setItem(
         "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
     )`);
@@ -3272,62 +3579,240 @@ test("delivered worker result failures are shown as acceptance failure", async (
     assert.doesNotMatch(rendered, /派发失败：Worker reported status/);
 });
 
-test("orchestrator requires explicit command review before creating an authorized run", async () => {
-    let savedPolicy = {};
+test("verification evidence shows the applied profile and skipped commands", async () => {
+    const evidence = JSON.stringify({
+        final_result: "{}",
+        verification: {
+            reason: "Verification passed",
+            results: [],
+            verification_profile: "docs_only",
+            skipped_commands: [{
+                argv: ["python3", "scripts/check_repo_policy.py"],
+                reason: "not_applicable",
+                profile: "docs_only",
+            }],
+        },
+    });
+    const detail = {
+        run: { run_id: "run-one", status: "running" },
+        task: planningFixture().tasks[0],
+        attempts: [{
+            attempt_id: "attempt-one", run_id: "run-one", item_id: "item-b",
+            source: "codex", session_id: "session-one", worker_id: "worker-one",
+            status: "failed", attempt_number: 1, turn_id: "turn-result",
+            reason: "Verification command failed", resources: [],
+            result: { evidence },
+        }],
+        worktrees: [], events: [], plan_error: "",
+    };
+    const h = await planningHarness({ extraRoutes: [[
+        "GET /api/orchestrator/runs/run-one", () => detail,
+    ]] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    const rendered = h.elements.get("#next-step-plan-content").innerHTML;
+    assert.match(rendered, /验证策略：docs_only/);
+    assert.match(rendered, /已跳过：.*check_repo_policy\.py/);
+});
+
+test("quiet orchestrator refresh skips unchanged plan DOM replacement", async () => {
+    const first = {
+        run: { run_id: "run-one", status: "running", updated_at: "one" },
+        task: planningFixture().tasks[0],
+        attempts: [], worktrees: [], events: [], plan_error: "",
+    };
+    const changed = {
+        ...first,
+        run: { ...first.run, updated_at: "two" },
+    };
+    let response = first;
+    const h = await planningHarness({ extraRoutes: [[
+        "GET /api/orchestrator/runs/run-one", () => response,
+    ]] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+
+    h.run(`globalThis.__originalRenderNextStepPlan = renderNextStepPlan;
+        globalThis.__renderWrites = 0;
+        renderNextStepPlan = function (...args) {
+            globalThis.__renderWrites += 1;
+            return globalThis.__originalRenderNextStepPlan(...args);
+        };`);
+
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    assert.equal(h.run("__renderWrites"), 0,
+        "unchanged automatic refresh must not replace plan DOM");
+
+    response = changed;
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    assert.equal(h.run("__renderWrites"), 1,
+        "changed run data must still refresh the plan DOM");
+});
+
+test("orchestrator retry shows an in-card pending state", async () => {
+    const plan = autoDispatchPlanningFixture();
+    const detail = {
+        run: { run_id: "run-one", status: "running" },
+        task: plan.tasks[0],
+        attempts: [{
+            attempt_id: "attempt-one", run_id: "run-one", item_id: "item-b",
+            source: "codex", session_id: "session-one", worker_id: "worker-one",
+            status: "exception", attempt_number: 1,
+            reason: "No verification commands configured", resources: [], result: {},
+        }],
+        worktrees: [], events: [], plan_error: "",
+    };
+    const retryResponse = deferred();
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/next-step/plan", () => ({ ok: true, plan })],
+        ["GET /api/orchestrator/runs/run-one", () => detail],
+        ["POST /api/orchestrator/items/item-b/retry", () => retryResponse.promise],
+    ] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    const target = {
+        disabled: false,
+        dataset: { orchestratorRetry: "item-b" },
+        closest(selector) {
+            return selector === "button[data-orchestrator-retry]" ? this : null;
+        },
+    };
+    const pending = h.elements.get("#next-step-plan-content")
+        .dispatchEvent({ type: "click", target });
+    await h.flush();
+    const rendered = h.elements.get("#next-step-plan-content").innerHTML;
+    assert.match(rendered, /正在重新派发/);
+    assert.match(rendered, /disabled/);
+    retryResponse.resolve({ ok: true, attempt: { ...detail.attempts[0], status: "sent" } });
+    await pending;
+    assert.equal(h.requests("/api/orchestrator/items/item-b/retry").length, 1);
+});
+
+test("future-stage suggestions do not expose automatic retry", async () => {
+    const plan = planningFixture();
+    const task = plan.tasks[0];
+    const future = task.items.find((entry) => entry.id === "item-b");
+    future.stage = "verification";
+    future.scope = "suggested";
+    const detail = {
+        run: { run_id: "run-one", status: "running" },
+        task,
+        attempts: [{
+            attempt_id: "attempt-one", run_id: "run-one", item_id: "item-b",
+            source: "codex", session_id: "session-one", worker_id: "worker-one",
+            status: "exception", attempt_number: 1,
+            reason: "Item is not in the current stage", resources: [], result: {},
+        }],
+        worktrees: [], events: [], plan_error: "",
+    };
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/next-step/plan", () => ({ ok: true, plan })],
+        ["GET /api/orchestrator/runs/run-one", () => detail],
+    ] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    const rendered = h.elements.get("#next-step-plan-content").innerHTML;
+    assert.match(rendered, /阶段未到/);
+    assert.doesNotMatch(rendered, /重试自动派发/);
+});
+
+test("orchestrator starts write work without a verification command", async () => {
+    let savedPolicy;
     const h = await planningHarness({ extraRoutes: [
         ["POST /api/orchestrator/plans", (_, options) => {
             savedPolicy = JSON.parse(options.body).policy;
-            return { run: { run_id: "reviewed-run", status: "created", policy: savedPolicy } };
+            return { run: { run_id: "worker-run", status: "created", policy: savedPolicy } };
         }],
-        ["POST /api/orchestrator/runs/reviewed-run/start", () => ({
-            run: { run_id: "reviewed-run", status: "running", policy: savedPolicy },
-        })],
-        ["GET /api/orchestrator/runs/reviewed-run", () => ({
-            run: { run_id: "reviewed-run", status: "running", policy: savedPolicy },
+        ["POST /api/orchestrator/runs/worker-run/start", (_, options) => {
+            assert.equal(JSON.parse(options.body).worker_verification, true);
+            return { run: { run_id: "worker-run", status: "running", policy: savedPolicy } };
+        }],
+        ["GET /api/orchestrator/runs/worker-run", () => ({
+            run: { run_id: "worker-run", status: "running", policy: savedPolicy },
             task: planningFixture().tasks[0], attempts: [], worktrees: [], events: [],
         })],
     ] });
     h.run(`nextStepPlan.tasks[0].items[1].write_paths = ["backend/module.py"];
-        nextStepPlan.tasks[0].items[1].verification_commands = [["python3", "-m", "unittest"]];
+        nextStepPlan.tasks[0].items[1].verification_commands = [];
+        nextStepPlan.tasks[0].items[2].verification_commands = [["git", "status"]];
         renderOrchestratorPanel();`);
-    assert.equal(h.elements.get("#orchestrator-command-review").hidden, false);
-    assert.equal(h.elements.get("#orchestrator-authorize-commands").checked, false);
-    assert.match(h.elements.get("#orchestrator-commands").textContent, /python3/);
     await h.click("#orchestrator-start");
-    assert.equal(h.requests("/api/orchestrator/plans").length, 0);
-    assert.match(h.elements.get("#orchestrator-message").textContent, /授权/);
-    const consent = h.elements.get("#orchestrator-authorize-commands");
-    consent.checked = true;
-    await consent.dispatchEvent({ type: "change" });
-    await h.click("#orchestrator-start");
-    assert.deepEqual(savedPolicy.verification_allowlist, [["python3", "-m", "unittest"]]);
     assert.equal(h.requests("/api/orchestrator/plans").length, 1);
+    assert.equal(savedPolicy.verification_mode, "worker");
+    assert.ok(savedPolicy.allowed_write_paths.includes("backend/module.py"));
+    assert.equal(Object.hasOwn(savedPolicy, "verification_commands"), false);
+    assert.equal(Object.hasOwn(savedPolicy, "verification_allowlist"), false);
+    assert.equal(h.run("orchestratorRun.run.status"), "running");
 });
 
-test("orchestrator command changes revoke approval and commands render as text", async () => {
-    const h = await planningHarness();
-    h.run(`nextStepPlan.tasks[0].items[1].verification_commands = [["echo", "<img src=x>"]];
-        renderOrchestratorPanel();`);
-    assert.match(h.elements.get("#orchestrator-commands").textContent, /<img src=x>/);
-    assert.doesNotMatch(h.elements.get("#orchestrator-commands").innerHTML, /<img/);
-    const consent = h.elements.get("#orchestrator-authorize-commands");
-    consent.checked = true;
-    await consent.dispatchEvent({ type: "change" });
-    assert.equal(consent.checked, true);
-    h.run(`nextStepPlan.tasks[0].items[1].verification_commands = [["git", "push"]];
-        renderOrchestratorPanel();`);
-    assert.equal(consent.checked, false);
+test("cancelled orchestrator run exposes a new run action", async () => {
+    const plan = planningFixture();
+    const oldDetail = {
+        run: { run_id: "run-old", status: "cancelled", policy: { auto_accept_l1: false } },
+        task: plan.tasks[0], attempts: [], worktrees: [], events: [], plan_error: "",
+    };
+    const newDetail = {
+        run: { run_id: "run-new", status: "running", policy: { auto_accept_l1: false } },
+        task: plan.tasks[0], attempts: [], worktrees: [], events: [], plan_error: "",
+    };
+    let replacementPolicy = {};
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/orchestrator/runs/run-old", () => oldDetail],
+        ["POST /api/orchestrator/plans", (_, options) => {
+            replacementPolicy = JSON.parse(options.body).policy;
+            return { run: { run_id: "run-new", status: "created", policy: replacementPolicy } };
+        }],
+        ["POST /api/orchestrator/runs/run-new/start", () => ({ run: newDetail.run })],
+        ["GET /api/orchestrator/runs/run-new", () => newDetail],
+    ] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-old"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    assert.equal(h.elements.get("#orchestrator-start").hidden, false);
+    assert.equal(h.elements.get("#orchestrator-start").textContent, "新建运行");
+    assert.equal(h.elements.get("#orchestrator-status").textContent, "上次运行已取消");
+    assert.equal(h.elements.get("#orchestrator-stage-planning").checked, true);
     await h.click("#orchestrator-start");
-    assert.equal(h.requests("/api/orchestrator/plans").length, 0);
+    await h.flush();
+    assert.equal(h.requests("/api/orchestrator/plans").length, 1);
+    assert.equal(replacementPolicy.stage_planning.enabled, true);
+    assert.equal(h.run("orchestratorRun.run.run_id"), "run-new");
 });
 
-test("orchestrator refuses write tasks without verification commands", async () => {
-    const h = await planningHarness();
-    h.run(`nextStepPlan.tasks[0].items[1].write_paths = ["backend/module.py"];
-        renderOrchestratorPanel();`);
-    await h.click("#orchestrator-start");
-    assert.equal(h.requests("/api/orchestrator/plans").length, 0);
-    assert.match(h.elements.get("#orchestrator-message").textContent, /补充验证命令/);
+test("legacy verification approval can continue with Worker verification", async () => {
+    const plan = planningFixture();
+    const run = {
+        run_id: "run-legacy", status: "waiting_user", wait_code: "verification_approval",
+    };
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/orchestrator/runs/run-legacy", () => ({
+            run, task: plan.tasks[0], attempts: [], worktrees: [], events: [],
+        })],
+        ["POST /api/orchestrator/runs/run-legacy/resume", (_, options) => {
+            assert.equal(JSON.parse(options.body).worker_verification, true);
+            run.status = "running";
+            run.wait_code = "";
+            return { run };
+        }],
+    ] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-legacy"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    const resume = h.elements.get("#orchestrator-resume");
+    assert.equal(resume.hidden, false);
+    assert.equal(resume.textContent, "交给 Worker 验证并继续");
+    await h.click("#orchestrator-resume");
+    assert.equal(h.run("orchestratorRun.run.status"), "running");
 });
 
 test("orchestrator auto-accept switch persists to the run policy", async () => {
@@ -3362,6 +3847,84 @@ test("orchestrator auto-accept switch persists to the run policy", async () => {
     assert.deepEqual(JSON.parse(request.body), { auto_accept_l1: true });
     assert.equal(toggle.checked, true);
     assert.match(h.elements.get("#orchestrator-summary").innerHTML, /L1 自动/);
+});
+
+test("orchestrator worktree summary shows lease and update time", async () => {
+    const plan = planningFixture();
+    const detail = {
+        run: { run_id: "run-one", status: "running", policy: {}, stall_count: 2 },
+        task: plan.tasks[0], attempts: [], events: [], plan_error: "",
+        worktrees: [{
+            id: "wt-one", path: "/tmp/sidecar-worktree", state: "leased",
+            branch: "codex/run-one", lease_count: 1,
+            updated_at: "2026-12-02T09:30:00Z",
+        }],
+    };
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/orchestrator/runs/run-one", () => detail],
+    ] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    const summary = h.elements.get("#orchestrator-summary").innerHTML;
+    assert.match(summary, /\/tmp\/sidecar-worktree/);
+    assert.match(summary, /租约 1/);
+    assert.match(summary, /更新/);
+    assert.match(summary, /连续无进展[\s\S]*2 轮/);
+});
+
+test("orchestrator shows the next-stage draft and requires explicit approve", async () => {
+    const plan = planningFixture();
+    plan.tasks[0].stage_gate = {
+        from_stage: "analysis",
+        to_stage: "design",
+        status: "awaiting_approval",
+        request_id: "stage-request",
+        draft_digest: "stage-digest",
+        draft: {
+            reason: "分析已经完成",
+            items: [{
+                title: "完成设计", reason: "进入下一阶段",
+                verification_commands: [["python3", "-m", "unittest"]],
+                completion_criteria: ["给出设计方案"],
+            }],
+        },
+    };
+    const detail = {
+        run: {
+            run_id: "run-stage", status: "waiting_stage_approval",
+            policy: { auto_accept_l1: false, stage_planning: { enabled: true } },
+        },
+        task: plan.tasks[0], attempts: [], worktrees: [], events: [], plan_error: "",
+    };
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/orchestrator/runs/run-stage", () => detail],
+        ["POST /api/orchestrator/runs/run-stage/stage-plan/approve", (_, options) => ({
+            ok: true,
+            run: { ...detail.run, status: "running" },
+            plan,
+            request: JSON.parse(options.body),
+        })],
+    ] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-stage"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    assert.equal(h.elements.get("#orchestrator-status").textContent, "等待阶段批准");
+    assert.match(h.elements.get("#orchestrator-summary").innerHTML, /完成设计/);
+    assert.match(h.elements.get("#orchestrator-summary").innerHTML, /给出设计方案/);
+    assert.doesNotMatch(h.elements.get("#orchestrator-summary").innerHTML, /python3/);
+    const approve = h.elements.get("#orchestrator-stage-approve");
+    assert.equal(approve.hidden, false);
+    await h.click("#orchestrator-stage-approve");
+    const request = h.requests("/api/orchestrator/runs/run-stage/stage-plan/approve").at(-1);
+    assert.deepEqual(JSON.parse(request.body), {
+        request_id: "stage-request",
+        draft_digest: "stage-digest",
+        reason: "",
+        worker_verification: true,
+    });
 });
 
 test("late orchestrator mutations cannot bind a different session", async () => {
@@ -3485,12 +4048,170 @@ test("conditional follow-up requires explicit approval when verification fails",
     assert.match(rendered, /待批准/);
     assert.match(rendered, /data-plan-action="approve"[^>]*data-item-id="item-gated"/);
     await clickPlanAction(h, "approve", "item-gated");
+    assert.equal(h.elements.get("#next-step-plan-form").hidden, false);
+    assert.equal(h.elements.get("#next-step-plan-risk-row").hidden, true);
+    assert.match(h.elements.get("#next-step-plan-form-label").textContent, /批准/);
+    await submitPlanForm(h, "确认前置验证失败，需要执行修复事项。");
     const request = h.requests("/api/next-step/plan").find((entry) => entry.method === "POST");
     assert.deepEqual(JSON.parse(request.body), {
         source: "codex", session_id: "session-one", version: 1,
         task_id: "task-one", action: "approve", item_id: "item-gated",
-        reason: "用户在目标与待办中批准执行",
+        reason: "确认前置验证失败，需要执行修复事项。",
+        risk_acknowledged: false,
     });
+});
+
+test("high-risk suggested item approves through the active run without a second column", async () => {
+    const plan = planningFixture();
+    plan.tasks[0].stage = "implementation";
+    plan.tasks[0].items[0].status = "completed";
+    plan.tasks[0].items.push({
+        id: "item-rewrite", key: "rewrite", title: "执行远程 dev 历史重写",
+        kind: "work", scope: "suggested", status: "blocked", order: 3,
+        stage: "implementation", actions: ["rewrite", "push"], depends_on: [],
+        blocker: "等待用户明确授权历史重写和强制推送",
+        blocker_kind: "approval", blocker_basis: "runtime", requires_approval: true,
+        approval_status: "pending", completion_criteria: ["完成历史重写并验证"],
+    });
+    const approvedPlan = JSON.parse(JSON.stringify(plan));
+    approvedPlan.version = 2;
+    const approvedItem = approvedPlan.tasks[0].items.at(-1);
+    approvedItem.scope = "in_scope";
+    approvedItem.status = "pending";
+    approvedItem.blocker = "";
+    approvedItem.blocker_kind = "";
+    approvedItem.approval_status = "approved";
+    const detail = {
+        run: {
+            run_id: "run-one", status: "waiting_user",
+            last_error: "有事项等待人工批准后执行。", policy: {},
+        },
+        task: plan.tasks[0], attempts: [], worktrees: [], events: [], plan_error: "",
+    };
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/next-step/plan", () => ({ ok: true, plan })],
+        ["GET /api/orchestrator/runs/run-one", () => detail],
+        ["POST /api/orchestrator/items/item-rewrite/approve", (_, options) => ({
+            ok: true, plan: approvedPlan, request: JSON.parse(options.body),
+        })],
+    ] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+    const rendered = h.elements.get("#next-step-plan-content").innerHTML;
+    assert.match(rendered, /执行远程 dev 历史重写/);
+    assert.match(rendered, /待批准/);
+    assert.match(rendered, /判断依据：系统校验/);
+    assert.doesNotMatch(rendered, /判断依据：原文证据/);
+    assert.match(rendered, /data-plan-action="approve"[^>]*data-item-id="item-rewrite"/);
+
+    await clickPlanAction(h, "approve", "item-rewrite");
+    assert.equal(h.elements.get("#next-step-plan-form").hidden, false);
+    assert.equal(h.elements.get("#next-step-plan-risk-row").hidden, false);
+    assert.match(h.elements.get("#next-step-plan-form-label").textContent, /执行远程 dev 历史重写/);
+    await submitPlanForm(h, "仅重写 dev 分支并强制推送 origin/dev；先备份仓库");
+    assert.equal(
+        h.requests("/api/orchestrator/items/item-rewrite/approve").length,
+        0,
+    );
+    assert.match(h.elements.get("#next-step-plan-form-error").textContent, /不可逆影响/);
+    h.elements.get("#next-step-plan-risk").checked = true;
+    await submitPlanForm(h, "仅重写 dev 分支并强制推送 origin/dev；先备份仓库");
+    const request = h.requests("/api/orchestrator/items/item-rewrite/approve").at(-1);
+    assert.deepEqual(JSON.parse(request.body), {
+        run_id: "run-one",
+        reason: "仅重写 dev 分支并强制推送 origin/dev；先备份仓库",
+        risk_acknowledged: true,
+    });
+    assert.equal(
+        h.requests("/api/next-step/plan").filter((entry) => entry.method === "POST").length,
+        0,
+    );
+    assert.match(h.elements.get("#next-step-plan-content").innerHTML, /已批准/);
+});
+
+test("stale-stage high-risk item is converted to a follow-up task before approval", async () => {
+    const plan = planningFixture();
+    const oldTask = plan.tasks[0];
+    oldTask.stage = "verification";
+    oldTask.stage_status = "completed";
+    oldTask.items = oldTask.items.filter((item) => item.id === "item-a");
+    oldTask.items[0].status = "completed";
+    oldTask.items[0].stage = "verification";
+    oldTask.items[0].completion_evidence = "验收通过";
+    oldTask.items.push({
+        id: "item-rewrite", key: "rewrite", title: "执行远程 dev 历史重写",
+        kind: "work", scope: "suggested", status: "blocked", order: 1,
+        stage: "implementation", actions: ["rewrite", "push"], depends_on: [],
+        blocker: "等待用户明确授权", blocker_kind: "approval",
+        requires_approval: true, approval_status: "pending",
+    });
+    const followUp = planningFixture(2);
+    followUp.active_task_id = "task-follow-up";
+    followUp.tasks[0].task_status = "archived";
+    followUp.tasks.push({
+        id: "task-follow-up", goal: "执行远程 dev 历史重写",
+        task_status: "active", stage: "implementation", stage_status: "in_progress",
+        stage_entry: { stage: "implementation", approved: true },
+        items: [{
+            id: "item-follow-up", key: "rewrite", title: "执行远程 dev 历史重写",
+            kind: "work", scope: "suggested", status: "blocked", order: 0,
+            stage: "implementation", actions: ["rewrite", "push"], depends_on: [],
+            blocker: "等待用户明确授权", blocker_kind: "approval",
+            requires_approval: true, approval_status: "pending",
+        }],
+    });
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/next-step/plan", () => ({ ok: true, plan })],
+        ["POST /api/next-step/plan", () => ({ ok: true, plan: followUp })],
+    ] });
+    const rendered = h.elements.get("#next-step-plan-content").innerHTML;
+    assert.match(rendered, /阶段已过/);
+    assert.match(rendered, /data-plan-action="extract_task"[^>]*data-item-id="item-rewrite"/);
+    assert.doesNotMatch(rendered, /data-plan-action="approve"[^>]*data-item-id="item-rewrite"/);
+
+    await clickPlanAction(h, "extract_task", "item-rewrite");
+
+    const request = h.requests("/api/next-step/plan")
+        .filter((entry) => entry.method === "POST").at(-1);
+    assert.equal(JSON.parse(request.body).action, "extract_task");
+    assert.match(h.elements.get("#next-step-plan-content").innerHTML, /批准执行/);
+});
+
+test("manual acceptance uses the active run endpoint instead of rewriting the plan directly", async () => {
+    const plan = planningFixture();
+    plan.tasks[0].items[1].status = "awaiting_acceptance";
+    const completedPlan = planningFixture(2);
+    completedPlan.tasks[0].items[1].status = "completed";
+    completedPlan.tasks[0].items[1].completion_evidence = "用户核对结果后确认验收。";
+    const detail = {
+        run: { run_id: "run-one", status: "running", policy: {} },
+        task: plan.tasks[0], attempts: [], worktrees: [], events: [], plan_error: "",
+    };
+    const h = await planningHarness({ extraRoutes: [
+        ["GET /api/next-step/plan", () => ({ ok: true, plan })],
+        ["GET /api/orchestrator/runs/run-one", () => detail],
+        ["POST /api/orchestrator/items/item-b/complete", (_, options) => ({
+            ok: true, source: "codex", session_id: "session-one",
+            plan: completedPlan, request: JSON.parse(options.body),
+        })],
+    ] });
+    h.run(`window.localStorage.setItem(
+        "prompt-sidecar-orchestrator-run:local:codex:session-one", "run-one"
+    )`);
+    await h.run("loadOrchestratorRun({ quiet: true })");
+
+    await clickPlanAction(h, "complete", "item-b");
+    await submitPlanForm(h, "用户核对结果后确认验收。");
+
+    const request = h.requests("/api/orchestrator/items/item-b/complete").at(-1);
+    assert.deepEqual(JSON.parse(request.body), {
+        run_id: "run-one", evidence: "用户核对结果后确认验收。",
+    });
+    assert.equal(h.requests("/api/next-step/plan")
+        .filter((entry) => entry.method === "POST").length, 0);
+    assert.match(h.elements.get("#next-step-plan-content").innerHTML, /验收通过/);
 });
 
 test("plan completion form exposes and submits an optional commit", async () => {
@@ -3843,7 +4564,8 @@ test("ordinary send also carries the prompt user", async () => {
 });
 
 for (const [stage, label] of [["analysis", "分析"], ["design", "设计"],
-    ["implementation", "实施"], ["verification", "验证"]]) {
+    ["pre_implementation_verification", "实施前验证"],
+    ["implementation", "实施"], ["verification", "实施后验证"]]) {
     test(`plan localizes ${stage} and known owners`, async () => {
         const plan = planningFixture();
         plan.tasks[0].stage = stage;
@@ -3859,6 +4581,52 @@ for (const [stage, label] of [["analysis", "分析"], ["design", "设计"],
         assert.match(rendered, /负责人：Agent/);
     });
 }
+
+test("plan renders the native SVG graph with stage, blocker and revision nodes", async () => {
+    const h = await planningHarness();
+    h.run(`nextStepPlan.graph = {
+        version: 1, task_id: "task-one", plan_revision: 2,
+        lanes: [
+            {id: "analysis", state: "completed", item_ids: ["item:one"]},
+            {id: "design", state: "in_progress", item_ids: ["item:two"]},
+            {id: "implementation", state: "future", item_ids: []},
+            {id: "verification", state: "future", item_ids: []}
+        ],
+        nodes: [
+            {id: "start", type: "start", label: "开始", state: "start"},
+            {id: "stage:analysis", type: "stage", label: "分析", stage: "analysis", state: "completed"},
+            {id: "gate:analysis", type: "gate", label: "闸门", stage: "analysis", state: "approved"},
+            {id: "item:one", type: "item", item_id: "one", label: "已完成事项",
+                stage: "analysis", scope: "in_scope", status: "completed", state: "terminal",
+                added_plan_revision: 1, last_plan_revision: 1},
+            {id: "stage:design", type: "stage", label: "设计", stage: "design", state: "in_progress"},
+            {id: "gate:design", type: "gate", label: "闸门", stage: "design", state: "pending"},
+            {id: "item:two", type: "item", item_id: "two", label: "补充设计",
+                stage: "design", scope: "in_scope", status: "blocked", state: "blocked",
+                blocker: "需要人工批准", added_plan_revision: 2, last_plan_revision: 2},
+            {id: "stage:implementation", type: "stage", label: "实施",
+                stage: "implementation", state: "future"},
+            {id: "gate:implementation", type: "gate", label: "闸门",
+                stage: "implementation", state: "pending"},
+            {id: "stage:verification", type: "stage", label: "验证",
+                stage: "verification", state: "future"},
+            {id: "gate:verification", type: "gate", label: "闸门",
+                stage: "verification", state: "pending"},
+            {id: "end", type: "end", label: "结束", state: "end"}
+        ],
+        edges: [
+            {id: "edge:item:one:item:two:depends_on", type: "depends_on",
+                from: "item:one", to: "item:two", state: "completed"}
+        ],
+        meta: {ready_item_ids: [], revisions: [{}, {}]}
+    }; renderNextStepPlan();`);
+    const rendered = h.elements.get("#next-step-plan-content").innerHTML;
+    assert.match(rendered, /plan-graph-svg/);
+    assert.match(rendered, /data-node-id="start"/);
+    assert.match(rendered, /data-node-id="item:two"/);
+    assert.match(rendered, /需要人工批准/);
+    assert.match(rendered, /R2/);
+});
 
 test("empty plan has a simple analyze-first message", async () => {
     const h = await planningHarness({ extraRoutes: [

@@ -7,6 +7,7 @@ const { test } = require("node:test");
 const sessions = require("../frontend/modules/session_model.js");
 const settings = require("../frontend/modules/settings_model.js");
 const plans = require("../frontend/modules/plan_model.js");
+const graphs = require("../frontend/modules/plan_graph.js");
 
 test("session model owns filtering, grouping, channels and instance state", () => {
     const first = new sessions.SessionModel([
@@ -84,6 +85,28 @@ test("settings model builds API payloads and rejects stale loads", () => {
     );
 });
 
+test("plan model applies verification profiles to visible commands", () => {
+    const repoPolicy = ["python3", "scripts/check_repo_policy.py"];
+    const docsCommand = ["python3", "scripts/lint_doc_metadata.py", "--strict"];
+    const docsTask = {
+        items: [{
+            id: "docs", status: "pending", write_paths: ["README.md", "AGENTS.md"],
+            verification_commands: [repoPolicy, docsCommand],
+        }],
+    };
+    assert.equal(plans.verificationProfile(docsTask), "docs_only");
+    assert.deepEqual(plans.verificationCommands(docsTask), [docsCommand]);
+
+    const governanceTask = {
+        items: [{
+            id: "governance", status: "pending", write_paths: ["manifest.yaml"],
+            verification_commands: [repoPolicy, docsCommand],
+        }],
+    };
+    assert.equal(plans.verificationProfile(governanceTask), "repository_governance");
+    assert.deepEqual(plans.verificationCommands(governanceTask), [repoPolicy, docsCommand]);
+});
+
 test("plan model owns terminal filtering and deduplicated verification commands", () => {
     const task = {
         id: "task",
@@ -104,6 +127,11 @@ test("plan model owns terminal filtering and deduplicated verification commands"
         ["python3", "-m", "unittest"],
         ["node", "--check", "x.js"],
     ]);
+    assert.equal(plans.isReadOnlyCommand(["git", "status", "--short"]), true);
+    assert.equal(plans.isReadOnlyCommand(["git", "diff", "--check"]), true);
+    assert.equal(plans.isReadOnlyCommand(["git", "rev-parse", "dev"]), true);
+    assert.equal(plans.isReadOnlyCommand(["git", "push"]), false);
+    assert.equal(plans.isReadOnlyCommand(["git", "diff", "--output=/tmp/report"]), false);
     assert.equal(plans.planLocked({ analysis: { polling: true } }), true);
     assert.equal(plans.planLocked({
         planBusy: "", busy: false, sending: false, analysis: {},
@@ -125,11 +153,13 @@ test("frontend entry loads explicit model modules before the application", () =>
     const sessionIndex = html.indexOf("modules/session_model.js");
     const settingsIndex = html.indexOf("modules/settings_model.js");
     const planIndex = html.indexOf("modules/plan_model.js");
+    const graphIndex = html.indexOf("modules/plan_graph.js");
     const appIndex = html.indexOf("./app.js");
     assert.ok(sessionIndex > 0);
     assert.ok(settingsIndex > sessionIndex);
     assert.ok(planIndex > settingsIndex);
-    assert.ok(appIndex > planIndex);
+    assert.ok(graphIndex > planIndex);
+    assert.ok(appIndex > graphIndex);
 });
 
 test("application consumes the frontend model modules when present", () => {
@@ -172,6 +202,7 @@ test("application consumes the frontend model modules when present", () => {
         PromptSidecarSessionModel: sessions,
         PromptSidecarSettingsModel: settings,
         PromptSidecarPlanModel: plans,
+        PromptSidecarPlanGraph: graphs,
         document: {
             querySelector(selector) {
                 if (!elements.has(selector)) elements.set(selector, node());

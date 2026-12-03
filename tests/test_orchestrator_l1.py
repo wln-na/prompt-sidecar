@@ -32,13 +32,17 @@ from orchestrator_policy import PolicyEngine
 from orchestrator_scheduler import OrchestratorScheduler
 from orchestrator_service import RoutedDispatcher
 from orchestrator_store import OrchestratorStore, PersistentWorktreeRegistry
+from verification_profile import build_verification_authorization
 from worktree_manager import WorktreeError, WorktreeManager
 
 
 SCOPE = ("codex", "/private/repo")
 ANCHOR = {
     "turn_id": "turn-one",
-    "user_request": "Implement and test the worker change.",
+    "user_request": (
+        "Implementation complete. Verification passed. "
+        "Implement and test the worker change."
+    ),
     "final_result": "No implementation has started.",
 }
 
@@ -69,6 +73,7 @@ class SyntheticL1Bridge(SessionBridge):
             "model_selection": fixed_model_selection("session-default", "Default"),
             "session_creation": {"supported": True, "model_discovery": True},
             "turn_continuation": {"analysis": True},
+            "worker_execution": True,
         }
 
     def health(self) -> BridgeHealth:
@@ -88,6 +93,9 @@ class SyntheticL1Bridge(SessionBridge):
         return {"session_id": session_id, "model_id": model_id or "session-default"}
 
     def send(self, request: BridgeSendRequest) -> SendResult:
+        raise AssertionError("L1 must use the dedicated Worker endpoint")
+
+    def send_worker(self, request: BridgeSendRequest) -> SendResult:
         self.send_calls.append(request)
         self.request_text = request["message"]
         self.envelope = json.loads(request["message"])
@@ -188,6 +196,7 @@ class L1DispatcherTests(unittest.TestCase):
         proposal = {
             "task_relation": "same", "goal": "Implement and test the worker change.",
             "goal_basis": "explicit", "stage": "implementation",
+            "stage_quote": "Implementation complete.",
             "stage_status": "in_progress",
             "items": [{
                 "key": "change", "title": "Implement worker change", "kind": "work",
@@ -260,6 +269,50 @@ class L1DispatcherTests(unittest.TestCase):
         self.assertEqual(item["status"], "pending")
         self.assertIn("not allowlisted", self.store.list_attempts(run["run_id"])[0]["reason"])
 
+    def test_run_allowlist_is_default_when_item_has_no_commands(self) -> None:
+        run, _ = self.make_run()
+        ledger = self.plans.get(SCOPE, "session-one")
+        item = ledger["tasks"][0]["items"][0]
+        item["verification_commands"] = []
+        self.plans.store.save(SCOPE, "session-one", ledger, ledger["version"])
+        scheduler, _ = self.scheduler()
+
+        result = scheduler.tick(run_id=run["run_id"])
+
+        self.assertEqual(result.runs[0].dispatched, 1)
+        self.assertEqual(len(self.bridge.send_calls), 1)
+        attempt = self.store.list_attempts(run["run_id"])[0]
+        self.assertEqual(attempt["status"], "sent")
+
+    def test_docs_only_profile_skips_repo_policy_command(self) -> None:
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "ok", ""))
+        dispatcher = L1Dispatcher(self.bridge, self.worktrees, verification_runner=runner)
+        commands = [
+            ["python3", "scripts/check_secrets.py"],
+            ["python3", "scripts/check_repo_policy.py"],
+            ["git", "diff", "--check"],
+        ]
+        passed, evidence = dispatcher._verify(
+            {
+                "policy": {
+                    "allowed_write_paths": ["README.md", "AGENTS.md"],
+                    "verification_allowlist": commands,
+                },
+            },
+            {},
+            {},
+            {"path": str(self.repo)},
+        )
+
+        self.assertTrue(passed)
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(evidence["verification_profile"], "docs_only")
+        self.assertEqual(evidence["skipped_commands"], [{
+            "argv": ["python3", "scripts/check_repo_policy.py"],
+            "reason": "not_applicable",
+            "profile": "docs_only",
+        }])
+
     def test_missing_authorization_and_invalid_batch_never_run_a_partial_command(self) -> None:
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         dispatcher = L1Dispatcher(self.bridge, self.worktrees, verification_runner=runner)
@@ -276,6 +329,31 @@ class L1DispatcherTests(unittest.TestCase):
                 )
                 self.assertFalse(passed)
                 runner.assert_not_called()
+
+    def test_auto_authorization_is_revalidated_before_running(self) -> None:
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        dispatcher = L1Dispatcher(self.bridge, self.worktrees, verification_runner=runner)
+        command = ["git", "status", "--short"]
+        policy = {
+            "auto_authorize_read_only": True,
+            "verification_allowlist": [command],
+            "verification_authorization": build_verification_authorization([command]),
+        }
+        passed, _ = dispatcher._verify(
+            {"policy": policy}, {}, {"verification_commands": [command]},
+            {"path": str(self.repo)},
+        )
+        self.assertTrue(passed)
+        runner.assert_called_once_with(command, str(self.repo))
+
+        runner.reset_mock()
+        tampered = {**policy, "verification_allowlist": [["git", "push"]]}
+        passed, _ = dispatcher._verify(
+            {"policy": tampered}, {}, {"verification_commands": [["git", "push"]]},
+            {"path": str(self.repo)},
+        )
+        self.assertFalse(passed)
+        runner.assert_not_called()
 
     def test_explicit_run_command_is_verified_in_the_worktree(self) -> None:
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, "ok", ""))
@@ -297,6 +375,7 @@ class L1DispatcherTests(unittest.TestCase):
         proposal = {
             "task_relation": "same", "goal": "Run independent L1 probes.",
             "goal_basis": "explicit", "stage": "verification",
+            "stage_quote": "Verification passed.",
             "stage_status": "in_progress",
             "items": [{
                 "key": key,
@@ -312,7 +391,7 @@ class L1DispatcherTests(unittest.TestCase):
                     "python3", "-c",
                     f"from pathlib import Path; assert Path({path!r}).read_text() == 'worker output\\n'",
                 ]],
-                "source_quote": "Run independent L1 probes.",
+                "source_quote": ANCHOR["user_request"],
             } for key, path in zip(keys, write_paths)],
         }
         ledger = self.plans.reconcile(
@@ -371,6 +450,27 @@ class L1DispatcherTests(unittest.TestCase):
         with self.assertRaises(WorktreeError):
             self.worktrees.cleanup(worktree["id"])
 
+    def test_approved_high_risk_item_routes_to_l1_after_explicit_consent(self) -> None:
+        run, _ = self.make_run()
+        task = active_task(self.plans.get(SCOPE, "session-one"))
+        item = {
+            **task["items"][0],
+            "actions": ["rewrite", "push"],
+            "write_paths": [],
+            "requires_approval": True,
+            "approval_status": "approved",
+        }
+        dispatcher = RoutedDispatcher(
+            self.bridge, policy=PolicyEngine(), worktree_manager=self.worktrees,
+        )
+
+        self.assertIs(dispatcher._target(run, task, item), dispatcher.l1)
+        self.assertEqual(dispatcher.unavailable_reason(run, task, item), "")
+
+        unapproved = {**item, "approval_status": "pending"}
+        with self.assertRaises(RuntimeError):
+            dispatcher._target(run, task, unapproved)
+
     def test_auto_accept_l1_only_when_enabled(self) -> None:
         run, _ = self.make_run(auto_accept=True)
         scheduler, _ = self.scheduler()
@@ -378,7 +478,8 @@ class L1DispatcherTests(unittest.TestCase):
         result = scheduler.tick(run_id="run-l1")
         item = active_task(self.plans.get(SCOPE, "session-one"))["items"][0]
         self.assertEqual(item["status"], "completed")
-        self.assertTrue(result.runs[0].completed)
+        self.assertFalse(result.runs[0].completed)
+        self.assertEqual(self.store.get_run("run-l1")["status"], "waiting_stage_plan")
 
     def test_resume_warning_does_not_fail_an_accepted_l1_dispatch(self) -> None:
         self.bridge.resume_warning = "Warning: queued but could not resume thread"
@@ -411,6 +512,9 @@ class L1DispatcherTests(unittest.TestCase):
         self.assertNotIn(item["status"], {"completed", "awaiting_acceptance"})
         attempt = self.store.list_attempts("run-l1")[0]
         self.assertIn(attempt["status"], {"failed", "exception"})
+        evidence = json.loads(attempt["result"]["evidence"])
+        self.assertEqual(evidence["verification"]["reason"], "Verification command failed")
+        self.assertEqual(evidence["verification"]["verification_profile"], "code")
         records = self.store.list_worktrees()
         self.assertEqual(len(records), 1)
         self.assertTrue(Path(records[0]["path"]).exists())

@@ -8,22 +8,25 @@ from unittest.mock import patch
 import test_turn_continuation_api as continuation_tests
 from test_turn_continuation_api import ANCHOR
 import server
+from continuation_plan import active_task
 from continuation_store import ContinuationStore
 
 
 def proposed_plan() -> dict:
     return {
         "task_relation": "same", "goal": "改进下一步规划", "goal_basis": "explicit",
-        "stage": "analysis", "stage_status": "completed",
-        "reason": "分析已交付，可以进入设计；具体事件核查不阻塞设计。",
+        "stage": "design", "stage_status": "in_progress",
+        "stage_quote": "设计方案已完成。",
+        "reason": "设计已交付；具体事件核查留在后续阶段。",
         "constraints": ["本轮只设计，不修改实现。"],
         "items": [
             {"key": "design", "title": "编写改造设计", "kind": "proposal", "stage": "design",
-             "scope": "suggested", "priority": 1, "order": 0,
+             "scope": "in_scope", "priority": 1, "order": 0,
              "depends_on": [], "reason": "先明确待办存储和界面方案", "owner": "agent",
-             "completion_criteria": ["写出数据结构和验收用例"], "source_quote": "建议编写改造设计"},
+             "completion_criteria": ["写出数据结构和验收用例"],
+             "source_quote": "分析问题并提出改进方案"},
             {"key": "incident", "title": "核查具体事件", "kind": "verification",
-             "stage": "verification", "scope": "in_scope", "priority": 2, "order": 1,
+             "stage": "design", "scope": "in_scope", "priority": 2, "order": 1,
              "depends_on": [], "reason": "独立的证据缺口", "owner": "agent",
              "completion_criteria": ["记录真实输入输出"], "source_quote": "具体事件仍未验证"},
         ], "updates": [],
@@ -42,7 +45,7 @@ class ContinuationWorkflowTests(unittest.TestCase):
         server.TURN_CONTINUATION = server.TurnContinuation(ContinuationStore(self.db))
         self.snapshot["anchor"] = {
             **ANCHOR, "user_request": "分析问题并提出改进方案，本轮不修改实现。",
-            "final_result": "分析已完成。建议编写改造设计。具体事件仍未验证。",
+            "final_result": "分析已完成。设计方案已完成。具体事件仍未验证。",
         }
 
     def model_plan(self, proposal: dict | None = None) -> None:
@@ -79,11 +82,31 @@ class ContinuationWorkflowTests(unittest.TestCase):
         self.assertEqual(self.plan("another")["tasks"], [])
         self.bridge.send.assert_not_called()
 
+    def test_plan_responses_include_a_read_only_graph_for_the_active_task(self) -> None:
+        self.model_plan()
+        status, result = self.analyze()
+        self.assertEqual(status, 200, result)
+        graph = result["plan"]["graph"]
+        self.assertEqual(graph["task_id"], result["plan"]["active_task_id"])
+        node_ids = {node["id"] for node in graph["nodes"]}
+        self.assertIn("start", node_ids)
+        self.assertIn("end", node_ids)
+
+        plan = self.plan()
+        self.assertEqual(plan["graph"]["task_id"], plan["active_task_id"])
+
+        updated = self.action(
+            plan, "defer", plan["tasks"][0]["items"][1]["id"], reason="稍后处理",
+        )
+        self.assertEqual(updated[0], 200, updated[1])
+        self.assertEqual(updated[1]["plan"]["graph"]["task_id"], plan["active_task_id"])
+
     def test_direction_and_plan_are_passed_as_evidence_not_automatic_permissions(self) -> None:
         self.model_plan()
         self.analyze(direction="请先写设计")
         prompt = self.model.call_args.args[0]
         self.assertIn('"explicit_direction": "请先写设计"', prompt)
+        self.assertIn('"planning_state"', prompt)
         self.assertIn("NEVER permission", prompt)
         self.assertIn("Do not turn every limitation", prompt)
         self.assertIn("highest stage with direct completion evidence", prompt)
@@ -94,6 +117,9 @@ class ContinuationWorkflowTests(unittest.TestCase):
         self.assertIn("actions (concrete verbs", prompt)
         self.assertIn("write_paths (bounded relative paths", prompt)
         self.assertIn("classify them as L1 instead of read-only L0", prompt)
+        self.assertIn("Default to zero new suggested items", prompt)
+        self.assertIn("Put routine checks in completion_criteria", prompt)
+        self.assertNotIn("Every write item must propose applicable verification commands", prompt)
 
     def test_persistent_constraints_and_stage_progress_survive_next_analysis(self) -> None:
         proposal = proposed_plan()
@@ -150,10 +176,10 @@ class ContinuationWorkflowTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         task = result["plan"]["tasks"][0]
         self.assertEqual(task["stage"], "implementation")
-        self.assertEqual(task["stage_status"], "completed")
+        self.assertEqual(task["stage_status"], "in_progress")
         self.assertEqual(task["constraints"], ["本轮只做核验，不执行发布。"])
         self.assertEqual(task["persistent_constraints"], ["不得修改生产配置。"])
-        self.assertEqual(result["request_text"].count("不得修改生产配置"), 1)
+        self.assertEqual(result["status"], "blocked")
 
     def test_plan_change_invalidates_draft_and_stale_action(self) -> None:
         self.model_plan()
@@ -186,9 +212,17 @@ class ContinuationWorkflowTests(unittest.TestCase):
         message = result["request_text"]
         status, receipt = self.send(result["analysis_id"], message)
         self.assertEqual(status, 200, receipt)
+        self.assertIn("graph", receipt["plan"])
         task = self.plan()["tasks"][0]
         selected = next(item for item in task["items"] if item["id"] == result["selected_item_id"])
         self.assertEqual(selected["status"], "in_progress")
+        status, observed = self.request(
+            "GET",
+            "/api/next-step/delivery?source=codex&session_id=session-one"
+            f"&delivery_id={receipt['delivery_id']}",
+        )
+        self.assertEqual(status, 200, observed)
+        self.assertIn("graph", observed["plan"])
         server.TURN_CONTINUATION = server.TurnContinuation(ContinuationStore(self.db))
         status, retry = self.send(result["analysis_id"], message)
         self.assertEqual(status, 200, retry)
@@ -262,8 +296,22 @@ class ContinuationWorkflowTests(unittest.TestCase):
         self.assertEqual(status, 200, receipt)
         self.bridge.send.assert_called_once()
 
+        self.snapshot["anchor"] = {
+            **ANCHOR,
+            "user_request": "开始一个新任务：另一个独立任务",
+            "final_result": "当前问题需要单独修复。",
+        }
         new_plan = proposed_plan()
-        new_plan.update(task_relation="new", goal="另一个独立任务")
+        new_plan.update(
+            task_relation="new", task_relation_quote="开始一个新任务",
+            goal="另一个独立任务", stage="analysis",
+            stage_quote="开始一个新任务",
+            items=[{
+                "key": "fresh", "title": "处理新任务", "stage": "analysis",
+                "scope": "in_scope", "priority": 1,
+                "source_quote": "开始一个新任务",
+            }],
+        )
         self.model_plan(new_plan)
         _, second = self.analyze()
         self.assertTrue(second["selected_item_id"])
@@ -290,9 +338,10 @@ class ContinuationWorkflowTests(unittest.TestCase):
         )
         self.snapshot["anchor"] = {
             **ANCHOR,
-            "user_request": "点击分析下一步，会话的当前状态和历史的未完成的待办事项有冲突",
+            "user_request": "开始一个新任务：点击分析下一步，会话的当前状态和历史的未完成的待办事项有冲突",
             "final_result": "当前问题需要单独修复。",
         }
+        new_plan["task_relation_quote"] = "开始一个新任务"
         self.model_plan(new_plan)
         _, second = self.analyze()
         tasks = second["plan"]["tasks"]
@@ -300,13 +349,111 @@ class ContinuationWorkflowTests(unittest.TestCase):
         active = next(task for task in tasks if task["id"] == second["plan"]["active_task_id"])
         self.assertEqual(archived["task_status"], "archived")
         self.assertEqual(active["goal"], "修复过期待办冲突")
+        self.assertEqual(active["plan_revision"], 1)
 
         same_new_task = {**new_plan, "task_relation": "same", "items": []}
         self.model_plan(same_new_task)
         self.analyze()
         prompt = self.model.call_args.args[0]
-        self.assertNotIn(old_title, prompt)
-        self.assertIn("archived_tasks", prompt)
+        saved_plan = prompt.split('"saved_plan":', 1)[1].split(
+            ', "explicit_direction"', 1,
+        )[0]
+        self.assertNotIn(old_title, saved_plan)
+        self.assertIn("archived_tasks", saved_plan)
+
+    def test_completed_goal_direction_replans_and_can_create_new_task(self) -> None:
+        scope = self.bridge.turn_scope.return_value
+        old_anchor = {
+            "turn_id": "turn-old-goal",
+            "user_request": "请完成升级兼容性验证。",
+            "final_result": "验证通过，全部完成。",
+            "evidence": ["兼容性验证通过"],
+        }
+        ledger = server.TURN_CONTINUATION.plans.reconcile(
+            scope,
+            "session-one",
+            {
+                "task_relation": "new",
+                "goal": "完成升级兼容性验证",
+                "stage": "verification",
+                "stage_status": "completed",
+                "stage_quote": "验证通过",
+                "items": [{
+                    "key": "old-verification",
+                    "title": "完成升级兼容性验证",
+                    "stage": "verification",
+                    "scope": "in_scope",
+                    "source_quote": "请完成升级兼容性验证。",
+                }],
+            },
+            old_anchor,
+            "rev-old-goal",
+            0,
+            user_id="local",
+        )
+        old_task = active_task(ledger)
+        old_item = old_task["items"][0]
+        ledger = server.TURN_CONTINUATION.plans.update(
+            scope,
+            "session-one",
+            expected_version=ledger["version"],
+            task_id=old_task["id"],
+            action="complete",
+            item_id=old_item["id"],
+            evidence="兼容性验证通过",
+            user_id="local",
+        )
+        self.snapshot = {
+            **self.snapshot,
+            "revision": "rev-old-goal",
+            "anchor": old_anchor,
+            "latest_turn_id": old_anchor["turn_id"],
+            "turns": [{
+                "turn_id": old_anchor["turn_id"],
+                "user_requests": [old_anchor["user_request"]],
+            }],
+        }
+        direction = "接下来评估远程 dev 历史重写会改变什么，并给出回滚方案。"
+        self.model.return_value = json.dumps({
+            "status": "ready",
+            "request_text": "评估远程 dev 历史重写影响并给出回滚方案。",
+            "reason": "用户提供了新的独立目标。",
+            "plan": {
+                "task_relation": "new",
+                "task_relation_quote": direction,
+                "goal": "评估远程 dev 历史重写影响并给出回滚方案",
+                "goal_basis": "explicit",
+                "stage": "analysis",
+                "stage_status": "in_progress",
+                "stage_quote": direction,
+                "items": [{
+                    "key": "assess-rewrite",
+                    "title": "评估远程 dev 历史重写影响",
+                    "kind": "work",
+                    "stage": "analysis",
+                    "scope": "in_scope",
+                    "completion_criteria": ["列出受影响对象和回滚步骤"],
+                    "source_quote": direction,
+                }],
+            },
+        }, ensure_ascii=False)
+
+        status, result = self.analyze(direction=direction)
+
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["planning_mode"], "execute_existing", result)
+        self.assertEqual(self.model.call_count, 1)
+        self.assertIn(direction, self.model.call_args.args[0])
+        self.assertIn('"planning_mode": "direction_review"', self.model.call_args.args[0])
+        tasks = result["plan"]["tasks"]
+        archived = next(task for task in tasks if task["id"] == old_task["id"])
+        active = next(
+            task for task in tasks
+            if task["id"] == result["plan"]["active_task_id"]
+        )
+        self.assertEqual(archived["task_status"], "archived")
+        self.assertEqual(active["goal"], "评估远程 dev 历史重写影响并给出回滚方案")
+        self.assertEqual(active["items"][0]["source_quote"], direction)
 
     def test_plan_transition_failure_never_reserves_delivery(self) -> None:
         self.model_plan()
