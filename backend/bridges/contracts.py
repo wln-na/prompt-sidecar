@@ -123,6 +123,7 @@ class BridgeCapabilities(TypedDict):
     session_creation: NotRequired[SessionCreationCapability]
     turn_continuation: NotRequired[TurnContinuationCapability]
     read_only_execution: NotRequired[bool]
+    worker_execution: NotRequired[bool]
 
 
 class BridgeHealth(TypedDict, total=False):
@@ -168,6 +169,7 @@ class SendResult(TypedDict, total=False):
     accepted: bool
     mode: str
     queue_id: str
+    turn_id: str
     run_id: str
     resumed: bool
     resume_warning: str
@@ -231,6 +233,19 @@ class SessionBridge(ABC):
         """Create a native worker session when the adapter declares support."""
         raise NotImplementedError
 
+    def create_read_only_session(
+        self,
+        model_id: str = "",
+        cwd: str = "",
+        title: str = "",
+    ) -> dict[str, Any]:
+        """Create a worker session reserved for enforced read-only turns.
+
+        Bridges may override this when their runtime supports a session-level
+        sandbox. The turn-level `send_read_only` contract remains mandatory.
+        """
+        return self.create_session(model_id=model_id, cwd=cwd, title=title)
+
     def skill_catalog_target(self, packet: ContextPacket) -> tuple[SkillCatalogScope, str] | None:
         return None
 
@@ -251,6 +266,10 @@ class SessionBridge(ABC):
         enforcement here. A prompt instruction or ordinary send is not enforcement.
         """
         raise BridgeUnavailableError("Bridge cannot enforce read-only Worker execution")
+
+    def send_worker(self, request: BridgeSendRequest) -> SendResult:
+        """Send to a dedicated Worker with shell, file and network capabilities."""
+        raise BridgeUnavailableError("Bridge cannot provide native Worker execution")
 
 
 def empty_context_packet(

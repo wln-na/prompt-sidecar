@@ -34,11 +34,11 @@ class OrchestratorStoreTests(unittest.TestCase):
         self.store = OrchestratorStore(self.continuation)
         self.addCleanup(self.continuation.close)
 
-    def create_run(self, run_id: str = "run-one") -> dict:
+    def create_run(self, run_id: str = "run-one", *, task_id: str = "task-one") -> dict:
         return self.store.create_run(
             run_id=run_id,
             plan_id="plan-one",
-            task_id="task-one",
+            task_id=task_id,
             scope=SCOPE,
             session_id="session-one",
             user_id="local",
@@ -112,6 +112,25 @@ class OrchestratorStoreTests(unittest.TestCase):
             "dispatch_attempts", "approvals", "merge_jobs", "orchestrator_events",
         } <= tables)
 
+    def test_shared_checkout_serializes_workers_across_runs(self) -> None:
+        self.create_run("run-one")
+        self.create_run("run-two", task_id="task-two")
+        resource = ["checkout:/repo"]
+        first = self.store.claim_dispatch(
+            run_id="run-one", item_id="item-one", idempotency_key="one", resources=resource,
+        )
+        self.assertTrue(self.store.checkout_busy("/repo"))
+        with self.assertRaises(DispatchConflict):
+            self.store.claim_dispatch(
+                run_id="run-two", item_id="item-two", idempotency_key="two", resources=resource,
+            )
+        self.store.observe_dispatch(first["attempt_id"], "failed", reason="send rejected")
+        self.assertFalse(self.store.checkout_busy("/repo"))
+        second = self.store.claim_dispatch(
+            run_id="run-two", item_id="item-two", idempotency_key="two", resources=resource,
+        )
+        self.assertEqual(second["status"], "reserved")
+
     def test_dispatch_is_idempotent_and_one_active_attempt_per_item(self) -> None:
         self.create_run()
         first = self.store.claim_dispatch(
@@ -159,6 +178,93 @@ class OrchestratorStoreTests(unittest.TestCase):
         self.assertCountEqual(outcomes, ["claimed", "conflict"])
         self.assertEqual(len(self.store.list_attempts("run-one")), 1)
 
+    def test_concurrent_schema_upgrade_is_idempotent_from_legacy_table(self) -> None:
+        legacy_path = Path(self.directory) / "legacy" / "continuation.sqlite3"
+        legacy_path.parent.mkdir()
+        legacy_store = ContinuationStore(legacy_path)
+        legacy_store.close()
+        with closing(sqlite3.connect(legacy_path)) as connection:
+            connection.execute(
+                """
+                CREATE TABLE orchestrator_runs (
+                    run_id TEXT PRIMARY KEY,
+                    plan_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    scope_json TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    max_workers INTEGER NOT NULL,
+                    policy_json TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE dispatch_attempts (
+                    attempt_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    worker_id TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL,
+                    turn_id TEXT NOT NULL DEFAULT '',
+                    attempt_number INTEGER NOT NULL,
+                    resources_json TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.commit()
+
+        barrier = Barrier(2)
+
+        def initialize(_index: int) -> str:
+            barrier.wait()
+            try:
+                store = OrchestratorStore(ContinuationStore(legacy_path))
+                store.store.close()
+                return "ok"
+            except Exception as exc:  # pragma: no cover - failure detail is asserted
+                return type(exc).__name__ + ": " + str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(initialize, range(2)))
+
+        self.assertEqual(outcomes, ["ok", "ok"])
+        with closing(sqlite3.connect(legacy_path)) as connection:
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(orchestrator_runs)")
+            }
+            attempt_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(dispatch_attempts)")
+            }
+        self.assertTrue({
+            "wait_code", "stall_count", "progress_json", "dispatched_at",
+        } <= columns)
+        self.assertIn("dispatched_at", attempt_columns)
+        migrated = OrchestratorStore(ContinuationStore(legacy_path))
+        self.addCleanup(migrated.store.close)
+        migrated.create_run(
+            run_id="legacy-run", plan_id="plan", task_id="task", scope=SCOPE,
+            session_id="session", user_id="local", max_workers=1, policy={},
+        )
+        attempt = migrated.claim_dispatch(
+            run_id="legacy-run", item_id="item", idempotency_key="legacy-attempt",
+        )
+        self.assertTrue(attempt["created_at"])
+        sent = migrated.observe_dispatch(attempt["attempt_id"], "sent")
+        self.assertTrue(sent["dispatched_at"])
+
     def test_state_cas_attempt_transitions_and_event_order(self) -> None:
         self.create_run()
         started = self.store.update_run_status("run-one", "created", "running")
@@ -169,6 +275,7 @@ class OrchestratorStoreTests(unittest.TestCase):
             run_id="run-one", item_id="item-one", idempotency_key="attempt",
         )
         self.store.observe_dispatch(attempt["attempt_id"], "sent", turn_id="turn-1")
+        self.assertTrue(self.store.get_dispatch(attempt["attempt_id"])["dispatched_at"])
         self.store.observe_dispatch(attempt["attempt_id"], "started", turn_id="turn-1")
         result = self.store.observe_dispatch(
             attempt["attempt_id"], "result_ready", turn_id="turn-1",
@@ -178,6 +285,27 @@ class OrchestratorStoreTests(unittest.TestCase):
         self.assertEqual(result["status"], "result_ready")
         with self.assertRaises(StateConflict):
             self.store.observe_dispatch(attempt["attempt_id"], "sent")
+
+    def test_wait_code_stall_progress_persist_and_clear_on_resume(self) -> None:
+        self.create_run()
+        self.store.update_run_status("run-one", "created", "running")
+        waiting = self.store.update_run_status(
+            "run-one", "running", "waiting_user",
+            last_error="派发结果不确定", wait_code="ambiguous_dispatch",
+        )
+        self.store.update_run_progress(
+            "run-one", progress={"step": "observe", "attempts": 1}, stall_count=3,
+        )
+        self.continuation.close()
+        restarted = OrchestratorStore(ContinuationStore(self.path))
+        self.addCleanup(restarted.store.close)
+        loaded = restarted.get_run("run-one")
+        self.assertEqual(loaded["wait_code"], "ambiguous_dispatch")
+        self.assertEqual(loaded["stall_count"], 3)
+        self.assertEqual(loaded["progress"]["step"], "observe")
+
+        resumed = restarted.update_run_status("run-one", "waiting_user", "running")
+        self.assertEqual(resumed["wait_code"], "")
         first = self.store.record_event("run-one", "first", payload={"order": 1})
         second = self.store.record_event("run-one", "second", payload={"order": 2})
         self.assertEqual(

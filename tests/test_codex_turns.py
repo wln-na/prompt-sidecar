@@ -106,6 +106,25 @@ class CodexTurnsTests(unittest.TestCase):
         self.assertEqual(observation["status"], "ready")
         self.assertEqual(observation["final_result"], "Result")
 
+    def test_completed_automatic_continuation_uses_previous_human_request(self) -> None:
+        self.write(
+            *completed(FIRST, request="Implement the remaining task", result="First result"),
+            event("task_started", SECOND),
+            agent(SECOND, "Automatic continuation result"),
+            event(
+                "task_complete", SECOND,
+                last_agent_message="Automatic continuation result",
+            ),
+        )
+
+        result = self.read()
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["anchor"]["turn_id"], SECOND)
+        self.assertEqual(result["anchor"]["user_request"], "Implement the remaining task")
+        self.assertEqual(result["anchor"]["final_result"], "Automatic continuation result")
+        self.assertIn("automatic_continuation", result["anchor"]["evidence"])
+
     def test_running_and_aborted_turn_never_fall_back_to_previous_answer(self) -> None:
         self.write(*completed(FIRST), event("task_started", SECOND), user(SECOND, "Queued"))
         running = self.read()
@@ -214,6 +233,27 @@ class CodexTurnsTests(unittest.TestCase):
         packet = self.read()
         self.assertIsNone(packet["anchor"])
         self.assertEqual(packet["turns"][0]["user_requests"], [])
+
+    def test_scoped_user_allows_task_complete_message_when_agent_phase_is_missing(self) -> None:
+        self.write(
+            event("task_started", FIRST),
+            user(FIRST, "Run the bounded task"),
+            event(
+                "item_completed", FIRST, thread_id=SESSION,
+                item={
+                    "type": "AgentMessage",
+                    "content": [{"type": "Text", "text": "Final JSON result"}],
+                },
+            ),
+            event("task_complete", FIRST, last_agent_message="Final JSON result"),
+        )
+
+        packet = self.read()
+
+        self.assertEqual(packet["status"], "ready")
+        self.assertEqual(packet["anchor"]["user_request"], "Run the bounded task")
+        self.assertEqual(packet["anchor"]["final_result"], "Final JSON result")
+        self.assertIn("task_complete.last_agent_message", packet["anchor"]["evidence"])
 
     def test_mismatched_turn_or_session_cannot_supply_user_or_answer(self) -> None:
         foreign_user = user(FIRST, "Text from another thread")

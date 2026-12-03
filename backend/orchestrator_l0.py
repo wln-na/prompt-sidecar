@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from bridges.contracts import BridgeSendRequest, SessionBridge
@@ -20,22 +21,27 @@ _FORBIDDEN_RESULT = re.compile(
 
 
 class L0Dispatcher:
-    """Create/reuse a read-only Worker session and verify deterministic evidence."""
+    """Dispatch a read-only task to a dedicated Worker and verify its evidence."""
 
     def __init__(
         self,
         bridge: SessionBridge,
         *,
         policy: PolicyEngine | None = None,
-        worker_session_id: str = "",
         worker_model_id: str = "",
         cwd: str = "",
+        find_shared_worker: Callable[[str], dict | None] | None = None,
     ) -> None:
         self.bridge = bridge
         self.policy = policy or PolicyEngine()
-        self.worker_session_id = worker_session_id
         self.worker_model_id = worker_model_id
         self.cwd = cwd
+        self.find_shared_worker = find_shared_worker
+
+    def unavailable_reason(self, run: dict, task: dict, item: dict) -> str:
+        if self.bridge.capabilities().get("worker_execution") is not True:
+            return "当前桥接不支持 Worker 执行权限，已停止自动派发该事项"
+        return ""
 
     def __call__(self, run: dict, task: dict, item: dict) -> dict:
         decision = self.policy.decide(run, task, item).as_dict()
@@ -45,44 +51,34 @@ class L0Dispatcher:
         return decision
 
     def resources(self, run: dict, task: dict, item: dict) -> list[str]:
-        session_id = self._configured_session_id(run)
-        return [f"session:{self.bridge.source}:{session_id or 'new:' + run['run_id']}"]
+        return [f"session:{self.bridge.source}:new:{run['run_id']}"]
 
     def _run_policy(self, run: dict) -> dict:
         value = run.get("policy")
         return value if isinstance(value, dict) else {}
 
-    def _configured_session_id(self, run: dict) -> str:
-        return str(
-            self.worker_session_id or self._run_policy(run).get("worker_session_id") or ""
-        ).strip()
-
     def prepare(self, run: dict, task: dict, item: dict) -> dict:
-        self._require_read_only_execution()
+        reason = self.unavailable_reason(run, task, item)
+        if reason:
+            raise RuntimeError(reason)
         policy = self._run_policy(run)
         model_id = str(
             self.worker_model_id or policy.get("worker_model_id") or ""
         ).strip()
         cwd = str(self.cwd or policy.get("worker_cwd") or "").strip()
-        session_id = self._configured_session_id(run)
-        if not session_id and policy.get("use_parent_session") is True:
-            session_id = str(run.get("session_id") or "").strip()
-        if not session_id:
-            capability = self.bridge.capabilities().get("session_creation", {})
-            if capability.get("supported", False):
-                created = self.bridge.create_session(
-                    model_id=model_id,
-                    cwd=cwd,
-                    title=f"Sidecar L0 · {str(item.get('title') or item['id'])[:80]}",
-                )
-                session_id = str(created.get("session_id") or "").strip()
-                model_id = str(created.get("model_id") or model_id).strip()
-                if not session_id:
-                    raise RuntimeError("Bridge returned no Worker session ID")
-            elif policy.get("allow_parent_session_fallback") is True:
-                session_id = str(run.get("session_id") or "").strip()
-            if not session_id:
-                raise RuntimeError("Bridge cannot create or safely reuse an L0 Worker session")
+        created = self.find_shared_worker(run["run_id"]) if self.find_shared_worker else None
+        if not created:
+            if not self.bridge.capabilities().get("session_creation", {}).get("supported"):
+                raise RuntimeError("Bridge cannot create a dedicated Worker session")
+            if self.find_shared_worker:
+                title = f"Sidecar · {str(task.get('goal') or task['id'])[:80]}"
+            else:
+                title = f"Sidecar L0 · {str(item.get('title') or item['id'])[:80]}"
+            created = self.bridge.create_session(model_id=model_id, cwd=cwd, title=title)
+        session_id = str(created.get("session_id") or "").strip()
+        model_id = str(created.get("model_id") or model_id).strip()
+        if not session_id or session_id == run.get("session_id"):
+            raise RuntimeError("Bridge returned no dedicated L0 Worker session")
         return {
             "source": self.bridge.source,
             "adapter": getattr(self.bridge, "adapter", ""),
@@ -107,7 +103,11 @@ class L0Dispatcher:
     def send(
         self, run: dict, task: dict, item: dict, worker: dict, attempt: dict,
     ) -> dict:
-        self._require_read_only_execution()
+        reason = self.unavailable_reason(run, task, item)
+        if reason:
+            raise RuntimeError(reason)
+        if worker["session_id"] == run.get("session_id"):
+            raise RuntimeError("Worker execution requires a dedicated session")
         message = self._message(run, task, item, worker)
         model_selection = self.bridge.capabilities().get("model_selection", {})
         send_model_id = (
@@ -122,12 +122,16 @@ class L0Dispatcher:
             "model_id": send_model_id,
             "resume": True,
         }
-        result = self.bridge.send_read_only(request)
+        result = self.bridge.send_worker(request)
         if result.get("accepted"):
             return {
                 "status": "sent",
+                "turn_id": str(result.get("turn_id") or ""),
                 "request_text": message,
-                "sent_turn_id": str(result.get("run_id") or result.get("queue_id") or ""),
+                "sent_turn_id": str(
+                    result.get("turn_id") or result.get("run_id")
+                    or result.get("queue_id") or ""
+                ),
                 "resume_warning": str(result.get("resume_warning") or ""),
                 "client_user_message_id": str(
                     result.get("client_user_message_id") or ""
@@ -139,10 +143,6 @@ class L0Dispatcher:
             "request_text": message,
             "reason": str(result.get("stop_reason") or result.get("delivery") or "send rejected"),
         }
-
-    def _require_read_only_execution(self) -> None:
-        if self.bridge.capabilities().get("read_only_execution") is not True:
-            raise RuntimeError("Bridge cannot enforce read-only Worker execution")
 
     def observe(
         self, run: dict, task: dict, item: dict, worker: dict, attempt: dict,

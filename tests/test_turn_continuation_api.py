@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import test_standalone_api as standalone
 from test_dsh_turns import compress, finish, start
 import server
+from continuation_plan import active_task
 
 
 ANCHOR = {
@@ -100,6 +101,33 @@ class TurnContinuationApiTests(unittest.TestCase):
                 self.snapshot = {**self.snapshot, "status": state}
                 status, data = self.analyze()
                 self.assertEqual((status, data["status"], data["request_text"]), (200, state, ""))
+        self.model.assert_not_called()
+
+    def test_completed_stage_returns_stage_ready_without_model_call(self):
+        scope = ("codex", "/fixture/codex-home")
+        ledger = server.TURN_CONTINUATION.plans.reconcile(
+            scope, "session-one", {
+                "task_relation": "same", "goal": ANCHOR["user_request"],
+                "goal_basis": "explicit", "stage": "analysis",
+                "items": [{
+                    "key": "analysis", "title": "确认安装路径",
+                    "stage": "analysis", "scope": "in_scope",
+                    "source_quote": ANCHOR["user_request"],
+                }],
+            }, ANCHOR, "rev-plan", 0, user_id="local",
+        )
+        task = active_task(ledger)
+        server.TURN_CONTINUATION.plans.update(
+            scope, "session-one", expected_version=ledger["version"],
+            task_id=task["id"], action="complete", item_id=task["items"][0]["id"],
+            evidence="安装路径已确认。", user_id="local",
+        )
+        status, data = self.analyze()
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["status"], "stage_ready")
+        self.assertEqual(data["planning_mode"], "stage_completion")
+        self.assertEqual(data["required_action"], "start_orchestrator")
+        self.assertEqual(data["request_text"], "")
         self.model.assert_not_called()
 
     def test_completed_and_decision_require_new_review(self):
@@ -228,6 +256,45 @@ class TurnContinuationApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(data["error"], "Unsupported output_style")
         self.model.assert_not_called()
+
+    def test_approved_high_risk_request_uses_scope_and_prior_evidence(self) -> None:
+        request = server.TurnContinuation._item_request(
+            {
+                "goal": "执行远程 dev 历史重写",
+                "persistent_constraints": ["禁止发布"],
+            },
+            {
+                "id": "item-rewrite",
+                "title": "执行远程 dev 历史重写",
+                "stage": "implementation",
+                "scope": "in_scope",
+                "reason": "当前未授权执行。",
+                "approval_status": "approved",
+                "approval_scope": "只重写 dev，保留发布 ZIP 提交，并强制推送 origin/dev",
+                "risk_acknowledged": True,
+                "completion_criteria": [
+                    "用户明确选择是否重写远程 dev 历史及具体范围。",
+                    "明确确认历史重写和强制推送的不可逆影响。",
+                    "执行前重新核对工作区、分支和远程状态。",
+                    "报告授权记录是否明确批准具体重写范围。",
+                ],
+                "execution_evidence": [{
+                    "item_id": "assessment",
+                    "title": "评估远程 dev 历史重写的影响范围",
+                    "summary": "清理全部 ZIP 会重写 dev 的 115/116 个提交。",
+                }],
+            },
+            "", "", {},
+        )
+
+        self.assertIn("已确认授权范围：只重写 dev", request)
+        self.assertIn("不可逆影响已确认：是", request)
+        self.assertIn("评估远程 dev 历史重写的影响范围", request)
+        self.assertIn("清理全部 ZIP 会重写 dev 的 115/116 个提交", request)
+        self.assertIn("执行前重新核对工作区、分支和远程状态", request)
+        self.assertNotIn("当前未授权执行", request)
+        self.assertNotIn("用户明确选择是否重写", request)
+        self.assertNotIn("报告授权记录是否", request)
 
     def test_stale_or_unbound_actions_cannot_queue(self):
         _, data = self.analyze()

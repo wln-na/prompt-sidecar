@@ -28,13 +28,13 @@ from continuation_plan import PlanManager, active_task
 from continuation_store import ContinuationStore
 from orchestrator_l0 import L0Dispatcher
 from orchestrator_scheduler import OrchestratorScheduler
-from orchestrator_store import OrchestratorStore
+from orchestrator_store import OrchestratorStore, StateConflict
 
 
 SCOPE = ("codex", "/private/repo")
 ANCHOR = {
     "turn_id": "turn-one",
-    "user_request": "Collect evidence and report the result.",
+    "user_request": "Verification passed. Collect evidence and report the result.",
     "final_result": "No evidence has been collected yet.",
 }
 
@@ -54,7 +54,8 @@ class SyntheticL0Bridge(SessionBridge):
         self.final_result = ""
         self.envelope: dict = {}
         self.resume_warning = ""
-        self.read_only_execution = True
+        self.worker_execution = True
+        self.native_turn_id = ""
 
     def capabilities(self) -> BridgeCapabilities:
         return {
@@ -66,7 +67,7 @@ class SyntheticL0Bridge(SessionBridge):
             "model_selection": fixed_model_selection("session-default", "Default"),
             "session_creation": {"supported": self.can_create, "model_discovery": True},
             "turn_continuation": {"analysis": True},
-            "read_only_execution": self.read_only_execution,
+            "worker_execution": self.worker_execution,
         }
 
     def health(self) -> BridgeHealth:
@@ -93,7 +94,7 @@ class SyntheticL0Bridge(SessionBridge):
     def send(self, request: BridgeSendRequest) -> SendResult:
         raise AssertionError("L0 must not use ordinary unrestricted send")
 
-    def send_read_only(self, request: BridgeSendRequest) -> SendResult:
+    def send_worker(self, request: BridgeSendRequest) -> SendResult:
         self.send_calls.append(request)
         self.request_text = request["message"]
         self.envelope = json.loads(request["message"])
@@ -103,6 +104,7 @@ class SyntheticL0Bridge(SessionBridge):
             "accepted": True,
             "mode": "queue",
             "queue_id": "queue-one",
+            "turn_id": self.native_turn_id,
             "resume_warning": self.resume_warning,
         }
 
@@ -144,6 +146,7 @@ class L0DispatcherTests(unittest.TestCase):
         proposal = {
             "task_relation": "same", "goal": "Collect evidence and report the result.",
             "goal_basis": "explicit", "stage": "verification",
+            "stage_quote": "Verification passed.",
             "stage_status": "in_progress",
             "items": [{
                 "key": "collect", "title": "Collect evidence", "kind": "verification",
@@ -201,15 +204,24 @@ class L0DispatcherTests(unittest.TestCase):
         self.assertEqual(self.store.get_run("run-l0")["status"], "completed")
         self.assertEqual(len(self.bridge.send_calls), 1)
 
-    def test_l0_reuses_parent_only_when_explicitly_requested(self) -> None:
+    def test_native_turn_id_is_persisted_for_observation(self) -> None:
+        self.bridge.native_turn_id = "native-turn-one"
+        run, _ = self.make_run()
+        scheduler, _ = self.scheduler()
+        scheduler.tick(run_id=run["run_id"])
+        attempt = self.store.list_attempts("run-l0")[0]
+        self.assertEqual(attempt["turn_id"], "native-turn-one")
+        self.assertEqual(attempt["result"]["sent_turn_id"], "native-turn-one")
+
+    def test_l0_full_access_does_not_apply_to_parent_session(self) -> None:
         run, _ = self.make_run(policy={
             "allowed_write_paths": [], "auto_accept_l1": False,
             "use_parent_session": True,
         })
         scheduler, _ = self.scheduler()
         scheduler.tick(run_id=run["run_id"])
-        self.assertEqual(self.bridge.send_calls[0]["session_id"], "session-one")
-        self.assertEqual(self.bridge.created_calls, [])
+        self.assertEqual(self.bridge.send_calls[0]["session_id"], "worker-1")
+        self.assertEqual(len(self.bridge.created_calls), 1)
 
     def test_duplicate_tick_does_not_dispatch_twice(self) -> None:
         run, _ = self.make_run()
@@ -248,35 +260,68 @@ class L0DispatcherTests(unittest.TestCase):
         attempt = self.store.list_attempts("run-l0")[0]
         self.assertIn(attempt["status"], {"failed", "exception"})
 
-    def test_missing_read_only_enforcement_blocks_before_session_creation(self) -> None:
-        self.bridge.read_only_execution = False
+    def test_missing_full_access_capability_blocks_without_attempt(self) -> None:
+        self.bridge.worker_execution = False
         run, _ = self.make_run()
         scheduler, _ = self.scheduler()
         result = scheduler.tick(run_id=run["run_id"])
         self.assertEqual(result.runs[0].dispatched, 0)
+        self.assertEqual(result.runs[0].blocked, 1)
         self.assertEqual(self.bridge.created_calls, [])
         self.assertEqual(self.bridge.send_calls, [])
+        self.assertEqual(self.store.list_attempts("run-l0"), [])
         item = active_task(self.plans.get(SCOPE, "session-one"))["items"][0]
-        self.assertEqual(item["status"], "pending")
-        self.assertIn("read-only", self.store.list_attempts("run-l0")[0]["reason"])
+        self.assertEqual(item["status"], "blocked")
+        self.assertIn("Worker 执行权限", item["blocker"])
+        self.assertTrue(any(
+            event["event_type"] == "dispatch_unavailable"
+            for event in self.store.list_events("run-l0")
+        ))
 
-    def test_read_only_enforcement_is_rechecked_before_send(self) -> None:
+    def test_full_access_support_is_rechecked_before_send(self) -> None:
         run, task = self.make_run()
         _, dispatcher = self.scheduler()
         item = task["items"][0]
         worker = dispatcher.prepare(run, task, item)
-        self.bridge.read_only_execution = False
-        with self.assertRaisesRegex(RuntimeError, "read-only"):
+        self.bridge.worker_execution = False
+        with self.assertRaisesRegex(RuntimeError, r"执行权限|Worker execution"):
             dispatcher.send(run, task, item, worker, {})
         self.assertEqual(self.bridge.send_calls, [])
 
-    def test_manual_retry_after_preparation_failure_starts_and_accepts_the_item(self) -> None:
-        self.bridge.read_only_execution = False
+    def test_manual_retry_without_full_access_capability_creates_no_attempt(self) -> None:
         run, task = self.make_run()
         scheduler, _ = self.scheduler()
         scheduler.tick(run_id=run["run_id"])
-        self.bridge.read_only_execution = True
-        scheduler.retry(run["run_id"], task["items"][0]["id"], reason="capability restored")
+        attempt = self.store.list_attempts("run-l0")[0]
+        self.store.observe_dispatch(
+            attempt["attempt_id"], "unknown", reason="simulated lost turn",
+        )
+        self.bridge.worker_execution = False
+
+        with self.assertRaisesRegex(StateConflict, "Worker 执行权限"):
+            scheduler.retry(
+                run["run_id"], task["items"][0]["id"], reason="retry unavailable capability",
+            )
+
+        self.assertEqual(len(self.store.list_attempts("run-l0")), 1)
+        item = active_task(self.plans.get(SCOPE, "session-one"))["items"][0]
+        self.assertEqual(item["status"], "blocked")
+        self.assertIn("Worker 执行权限", item["blocker"])
+
+    def test_restored_full_access_capability_requires_explicit_resume(self) -> None:
+        self.bridge.worker_execution = False
+        run, task = self.make_run()
+        scheduler, _ = self.scheduler()
+        scheduler.tick(run_id=run["run_id"])
+        self.bridge.worker_execution = True
+        ledger = self.plans.get(SCOPE, "session-one")
+        item = active_task(ledger)["items"][0]
+        self.plans.update(
+            SCOPE, "session-one", expected_version=ledger["version"],
+            task_id=task["id"], action="resume", item_id=item["id"],
+            reason="capability restored",
+        )
+        scheduler.tick(run_id=run["run_id"])
         item = active_task(self.plans.get(SCOPE, "session-one"))["items"][0]
         self.assertEqual(item["status"], "in_progress")
         self.bridge.final_result = json.dumps({
@@ -290,14 +335,43 @@ class L0DispatcherTests(unittest.TestCase):
         self.assertEqual(item["status"], "completed")
         self.assertEqual(len(self.bridge.send_calls), 1)
 
+    def test_manual_retry_resumes_stale_capability_blocker(self) -> None:
+        self.bridge.worker_execution = False
+        run, task = self.make_run()
+        scheduler, _ = self.scheduler()
+        scheduler.tick(run_id=run["run_id"])
+        item = active_task(self.plans.get(SCOPE, "session-one"))["items"][0]
+        self.assertEqual(item["status"], "blocked")
+
+        prior = self.store.claim_dispatch(
+            run_id=run["run_id"], item_id=item["id"],
+            idempotency_key="prior-capability-failure",
+        )
+        self.store.observe_dispatch(
+            prior["attempt_id"], "failed", reason="read-only capability missing",
+        )
+        self.bridge.worker_execution = True
+        self.bridge.native_turn_id = "native-retry-turn"
+
+        retried = scheduler.retry(
+            run["run_id"], item["id"], reason="capability restored",
+        )
+
+        item = active_task(self.plans.get(SCOPE, "session-one"))["items"][0]
+        self.assertEqual(item["status"], "in_progress")
+        self.assertEqual(item["blocker"], "")
+        self.assertEqual(retried["status"], "sent")
+        self.assertEqual(retried["turn_id"], "native-retry-turn")
+        self.assertEqual(len(self.bridge.send_calls), 1)
+
     def test_capability_without_implementation_never_falls_back_to_ordinary_send(self) -> None:
         run, task = self.make_run()
         _, dispatcher = self.scheduler()
         item = task["items"][0]
         worker = dispatcher.prepare(run, task, item)
-        with patch.object(self.bridge, "send_read_only", side_effect=lambda request:
-                          SessionBridge.send_read_only(self.bridge, request)):
-            with self.assertRaisesRegex(RuntimeError, "read-only"):
+        with patch.object(self.bridge, "send_worker", side_effect=lambda request:
+                          SessionBridge.send_worker(self.bridge, request)):
+            with self.assertRaisesRegex(RuntimeError, r"执行权限|Worker execution"):
                 dispatcher.send(run, task, item, worker, {})
         self.assertEqual(self.bridge.send_calls, [])
 

@@ -60,6 +60,11 @@ class StartupTests(unittest.TestCase):
                         self.fail(f"server exited during startup: {log.read()}")
                     self.assertEqual(status, 200)
                     self.assertTrue(json.loads(body)["ok"])
+                    status, body = self.get(port, "/api/bootstrap")
+                    bootstrap = json.loads(body)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(bootstrap["panel_mode"], "local")
+                    self.assertTrue(bootstrap["local_only"])
                     for path in ("/", "/app.js", "/styles.css", "/favicon.svg", "/prompt-flow.svg"):
                         with self.subTest(path=path):
                             self.assertEqual(self.get(port, path)[0], 200)

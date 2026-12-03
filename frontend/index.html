@@ -222,6 +222,15 @@
                     <button id="polish-button" class="primary-button" type="button">
                         <span class="button-label">润色草稿</span><span class="button-arrow">→</span>
                     </button>
+
+                    <details id="draft-analysis" class="draft-analysis hidden">
+                        <summary>
+                            <span>草稿分析</span>
+                            <span id="draft-analysis-summary" class="muted"></span>
+                        </summary>
+                        <div id="draft-analysis-body" class="draft-analysis-body" aria-live="polite"></div>
+                    </details>
+
                     <div id="bridge-status" class="bridge-status connection-status empty" aria-live="polite">
                         绑定会话后显示连接状态与能力
                     </div>
@@ -340,7 +349,14 @@
                             </button>
                         </div>
                         <p id="next-step-plan-status" role="status"></p>
-                        <div id="next-step-plan-content"></div>
+                        <div id="next-step-plan-content">
+                            <div id="next-step-plan-task"></div>
+                            <details id="next-step-plan-graph" class="next-step-graph" open hidden>
+                                <summary>目标流程图</summary>
+                                <div id="next-step-plan-graph-scroll" class="next-step-graph-scroll"></div>
+                            </details>
+                            <div id="next-step-plan-items"></div>
+                        </div>
                         <form id="next-step-plan-form" hidden>
                             <label id="next-step-plan-form-label" for="next-step-plan-note"></label>
                             <textarea id="next-step-plan-note" rows="3" required></textarea>
@@ -349,6 +365,13 @@
                                 <input id="next-step-plan-commit" type="text" maxlength="8000"
                                     placeholder="提交哈希、提交说明或链接">
                             </div>
+                            <label id="next-step-plan-risk-row" class="next-step-plan-risk-row"
+                                for="next-step-plan-risk" hidden>
+                                <input id="next-step-plan-risk" type="checkbox">
+                                <span><strong>确认不可逆影响</strong>
+                                    <small>我已理解历史重写和强制推送会改写提交 ID、影响已有克隆，并且通常不可逆。</small>
+                                </span>
+                            </label>
                             <p id="next-step-plan-form-error" role="alert"></p>
                             <div class="next-step-plan-actions">
                                 <button id="next-step-plan-submit" class="small-button" type="submit">
@@ -375,16 +398,20 @@
                             <span>L1 自动验收</span>
                             <small>开启后验证通过即完成；关闭时等待人工验收。</small>
                         </label>
+                        <label class="toggle-row orchestrator-auto-accept"
+                            for="orchestrator-stage-planning">
+                            <input id="orchestrator-stage-planning" type="checkbox">
+                            <span>阶段完成后生成下一阶段计划</span>
+                            <small>计划只生成草稿；批准前不会派发下一阶段事项。</small>
+                        </label>
+                        <p class="orchestrator-message">Worker 使用「帮我审批」，并按事项的完成条件执行检查。</p>
                         <p id="orchestrator-message" class="orchestrator-message" role="status"></p>
-                        <div id="orchestrator-command-review" hidden>
-                            <p class="orchestrator-message">启动前请检查验证命令。
-                                它们将在本机 worktree 中执行，请只授权你信任的命令。</p>
-                            <pre id="orchestrator-commands" class="orchestrator-commands"></pre>
-                            <label class="toggle-row" for="orchestrator-authorize-commands">
-                                <input id="orchestrator-authorize-commands" type="checkbox">
-                                <span>授权执行以上验证命令</span>
-                            </label>
-                        </div>
+                        <label class="toggle-row orchestrator-auto-accept"
+                            for="orchestrator-isolated-worktrees">
+                            <input id="orchestrator-isolated-worktrees" type="checkbox">
+                            <span>用独立 worktree 隔离写入</span>
+                            <small>开启后，文件改动留在单独的 Git 工作目录。关闭时，Worker 直接在当前项目目录接续执行。</small>
+                        </label>
                         <div id="orchestrator-summary" class="orchestrator-summary"></div>
                         <div class="next-step-plan-actions">
                             <button id="orchestrator-start" class="small-button" type="button">启动</button>
@@ -392,6 +419,18 @@
                             <button id="orchestrator-resume" class="small-button" type="button" hidden>恢复</button>
                             <button id="orchestrator-recover" class="small-button" type="button" hidden>
                                 恢复异常运行
+                            </button>
+                            <button id="orchestrator-stage-approve" class="small-button" type="button" hidden>
+                                批准并继续
+                            </button>
+                            <button id="orchestrator-stage-reject" class="small-button" type="button" hidden>
+                                拒绝草稿
+                            </button>
+                            <button id="orchestrator-stage-retry" class="small-button" type="button" hidden>
+                                重新生成
+                            </button>
+                            <button id="orchestrator-cancel" class="small-button" type="button" hidden>
+                                取消运行
                             </button>
                             <button id="orchestrator-refresh" class="small-button" type="button">刷新状态</button>
                         </div>
@@ -472,7 +511,6 @@
                 <p id="install-message" class="onboarding-message">正在检查 127.0.0.1:9876。</p>
                 <div class="onboarding-actions">
                     <a id="installer-download" class="small-button link-button" href="https://raw.githubusercontent.com/wln-na/prompt-sidecar/main/scripts/install-local.sh" download>下载 macOS 安装器</a>
-                    <a id="sidepanel-download" class="small-button link-button" href="https://app.promptsidecar.com/prompt-sidecar-side-panel.zip" download>下载 Side Panel 扩展</a>
                     <button id="copy-installer-command" class="small-button ghost" type="button">复制安装命令</button>
                     <button id="retry-connector" class="small-button ghost" type="button">我已安装，重新检测</button>
                 </div>
@@ -711,6 +749,7 @@
         <script src="./modules/session_model.js"></script>
         <script src="./modules/settings_model.js"></script>
         <script src="./modules/plan_model.js"></script>
+        <script src="./modules/plan_graph.js"></script>
         <script src="./app.js"></script>
 </body>
 </html>

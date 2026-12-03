@@ -19,14 +19,22 @@
 ### 分析下一步
 
 绑定支持轮次分析的会话后，点击「分析下一步」。Sidecar 结合最近完成的轮次和已保存的待办，
-展示任务目标、当前阶段、推荐原因和完整清单，再为推荐事项生成一份可编辑草稿。
-分析已经交付时，可以建议进入设计；未验证项只有确实构成前置条件时才阻塞相关事项。
-推测目标和建议范围会单独标明，建议本身不代表用户已授权实施。
+先判断这一轮是消费已有事项、在同一任务内补充计划、等待阶段闸门还是收束目标，再生成一份
+可编辑草稿。当前阶段有可执行事项时优先使用已有事项，不会把每轮都变成新的泛化建议；没有
+可执行事项时才允许在原任务内补充计划。分析已经交付时，可以建议进入设计；未验证项只有确实
+构成前置条件时才阻塞相关事项。推测目标和建议范围会单独标明，建议本身不代表用户已授权实施。
+当前阶段没有待执行或已完成事项时，可以在「目标与待办」填写原因并跳过，最终验证阶段除外。
+每次进入相邻阶段，原事项和跳过记录仍可查。自动运行等待空阶段时，跳过后会暂停，可核对后恢复。
+阶段完成后只生成下一阶段草稿，批准前不会派发。整个目标完成且没有补充方向时不再生成待办；
+如果勾选「结合我的补充方向」并提供了新目标，Sidecar 会重新判断它属于原任务还是独立任务，
+关系不清楚时先请求确认，不会静默停在“当前任务已完成”。
 
 清单支持选择其他事项生成草稿、调整顺序、延期、恢复、取消、标记替代，以及填写证据验收完成。
 完成条件、依赖和来源原文可展开查看。不同任务分别保留，可以切换；本轮没提及的待办不会自动消失。
-开始一个新任务时，旧任务会自动归档；其未完成事项只保留在历史中，不再进入当前任务的模型分析，
-只有显式切换回该任务时才恢复为当前任务。
+“目标与待办”中的原生 SVG 流程图会按固定阶段泳道展示开始、结束、事项依赖、串行/并行就绪关系、
+建议事项、未来阶段、卡点、阶段闸门和每次计划补充的修订号。图只负责展示结构，不直接派发。
+开始一个新任务必须有明确的独立目标证据；旧任务会归档，其未完成事项只保留在历史中，不再进入
+当前任务的模型分析，只有显式切换回该任务时才恢复为当前任务。
 持续生效的用户约束与仅限本轮/当前阶段的约束分开保存，界面会标明阻塞来自原文证据还是模型推断。
 执行结果会绑定到对应投递轮次，即使之后又完成了几轮，再回来核对仍能回收该事项的结果证据。
 只有勾选「结合我的补充方向」时，左侧草稿才会进入下一步分析；默认只读取会话与保存的清单。
@@ -43,32 +51,53 @@
 Codex 和 DSH 在桥接支持写入时可以发送；只读桥接可以复制草稿。
 
 轮次分析使用 `POST /api/next-step`，清单读写使用 `GET/POST /api/next-step/plan`，
-发送使用 `POST /api/send`，投递观察使用 `GET /api/next-step/delivery`。
+发送使用 `POST /api/send`，投递观察使用 `GET /api/next-step/delivery`。计划响应中的
+`plan.graph` 是只读 SVG 投影数据，图本身不会触发分析、批准、发送或执行。
 清单、草稿校验和投递记录保存在本机 `config/continuation.sqlite3`，按桥接来源、会话和提示词用户隔离。
 写入使用版本检查，遇到其他页面同时修改时要求刷新；服务重启后可恢复清单和投递状态。
 用户标识用于本机配置隔离，不是远程鉴权边界。
 
+当 Codex 最新完成轮次是没人发起的自动续跑时，下一步分析会回退到最近一条有人类请求的
+完成轮次，并结合该自动续跑的最新结果生成 anchor；正在执行或中止的轮次仍不会回退。
+
 ### 多会话自动调度
 
 「目标与待办」右侧栏可以为一个已有任务创建自动调度运行。运行必须由用户显式启动；
-Sidecar 启动后台调度线程不等于自动创建或启动运行。首版只自动执行 L0 只读事项和 L1
-隔离 worktree 事项：
+Sidecar 启动后台调度线程不等于自动创建或启动运行。
 
-- L0 要求桥接声明 `read_only_execution: true` 并实现 `send_read_only`，对整个 Worker
-  轮次强制只读，包括复用父会话的情况。缺少该能力时在创建或发送前拒绝派发；提示词中的
-  「只读」约束不算权限保证。目前真实桥接尚未声明这一能力，自动 L0 暂不可用。
-- L1 在 Sidecar 自己的 Git worktree 中创建 Worker、运行明确授权的验证命令，默认进入
-  「待验收」；可在自动调度面板打开「L1 自动验收」，开关会写入运行 policy，开启后
-  后续验证结果自动完成，关闭时继续等待人工验收。命令必须与创建运行时
-  `policy.verification_allowlist` 中的完整 argv 数组一致；计划中的命令只是提议，
-  不能自行授权。网页会在启动前列出命令，需勾选「授权执行以上验证命令」；命令变更后
-  授权失效，必须重新确认。后端在创建 Worker 前检查，执行验证前再次核对；未授权或
-  格式错误的批次不会执行任何命令。准备阶段被拒绝的事项保持待处理并记录派发原因。
-- Codex Worker 会话以 `Sidecar L0/L1` 名称出现在原生会话列表；创建后会先落盘，再通过
-  `codex queue --resume` 启动，避免只创建线程但无法投递。只要 CLI 返回 `queue_id`，
-  消息即视为已接受；`--resume` 警告会写入派发证据，不把已排队消息误判为失败。
-- L2/L3 只显示审批入口，首版不自动合并、创建 PR、推送、发布、删除或执行生产变更。
+「分析下一步」优先复用已有事项。模型把同一交付物的常规核对写进完成条件，默认不新增建议。
+有明确依据且可以单独交付的后续工作才适合作为建议。
+
+- 新运行默认让同一个 Worker 在当前项目目录接续执行。每个事项仍有独立轮次和验收结果。
+  写入会直接落在该目录。勾选「用独立 worktree 隔离写入」可让 L1 使用独立 worktree。
+  已保存的运行沿用其创建时的执行目录策略。
+- 原生 Codex Worker 可以读文件、运行命令和访问网络。首次派发和重试均使用「帮我审批」
+  （`on-request` 和 `auto_review`）。Worker 使用专用会话，L0 事项的授权范围为读取和验证。
+  其他桥接需要实现 `worker_execution` 才能派发。
+- Worker 按事项的完成条件运行必要检查，并逐项回填结果或证据。新运行启动和派发时无需填写或
+  勾选验证命令。L1 默认进入「待验收」。开启「L1 自动验收」后，Worker 结果通过完成条件校验即可完成。
+- 旧运行若停在等待验证命令授权，可点击「交给 Worker 验证并继续」切换。通过旧 API 显式配置的
+  Sidecar 验证模式仍支持命令白名单。
+- 手动重试和首次派发都会保存 `sent_turn_id` 与 `client_user_message_id`。后续观察只合并
+  新证据，不会覆盖这些关联字段；新 turn 尚未出现时继续等待，不提前判为 unknown。
+- Codex Worker 会话以 `Sidecar` 开头显示在原生会话列表。会话先落盘，再由原生
+  App Server 恢复会话并启动 Worker 轮次。自动调度使用返回的原生轮次 ID 关联执行结果。
+- L2/L3 先停在事项审批门；批准后只有具备明确范围和可用 Worker 的事项才进入
+  Worker 执行。Sidecar 本身仍不直接合并、创建 PR、推送、发布、删除或执行生产变更。
 - 暂停只停止新派发，已有派发仍会继续观察；服务重启后不会重发状态不确定的派发。
+- 派发结果长期无法确认时，运行进入 `waiting_user` 并只保留一次可读错误；该状态仍会观察
+  迟到结果，确认成功后自动恢复运行，不会反复写入同一异常事件。每个 attempt 在 `sent`
+  时记录 `dispatched_at`；超过运行 policy 的 `attempt_stale_seconds`（默认 300 秒）仍没有
+  `started` 或 `result_ready` 时，记 `attempt_stale` 并以 `ambiguous_dispatch` 进入
+  `waiting_user`，不会自动重发。
+- 调度 tick 返回本轮的 `progress` 和 `stalled`；连续零进展的次数持久化到运行记录，页面
+  显示“连续无进展”轮数。
+- 活跃运行中的待验收事项使用 `POST /api/orchestrator/items/{item_id}/complete` 提交验收证据，
+  仍由原运行和原事项状态机消费，不通过并行的 `/api/next-step/plan` 改写账本。
+- 如果待办所属阶段已经过去，页面显示“阶段已过”和“转为后续任务”，而不是伪造未来阶段；
+  转换会归档旧任务、建立处于该事项阶段的后续任务，原事项的审批和执行证据保留。
+- unknown attempt 使用 `POST /api/orchestrator/items/{item_id}/abandon` 人工放弃；必须填写原因，
+  放弃后的重新派发仍需用户显式触发。
 - 运行因可恢复的编排异常进入 `failed` 后，可执行“恢复异常运行”：状态回到暂停，
   未确认的派发转为未知且不会自动重发，保留事件和 attempt 证据。
 - Worker 最终结果必须返回 JSON，含准确的 `run_id`、`item_id`、`status: completed`，
@@ -83,10 +112,25 @@ Sidecar 启动后台调度线程不等于自动创建或启动运行。首版只
 
 自动调度状态保存在 `config/continuation.sqlite3` 的独立运行态表中。最小接口包括
 `POST /api/orchestrator/plans`、运行 start/pause/resume、运行详情、worktree 列表与显式清理。
+阶段闸门使用 `POST /api/orchestrator/runs/{run_id}/stage-plan/{approve|reject|retry}`；
+运行取消使用 `POST /api/orchestrator/runs/{run_id}/cancel`。
+自动调度运行期间，待办清单仍可只读刷新；“分析下一步”、所有计划写操作和手动发送
+会要求先取消或终结该运行，避免自动调度和手动控制同时改写同一任务。
 网页只显示运行、Worker、worktree、待验收和审批摘要，不展示完整 Worker transcript。
-验证命令白名单限制可执行的 argv，不是操作系统沙箱；运行策略应只授权已经审查过的
-命令和脚本。Worktree 隔离文件改动，不能隔离网络、用户凭据或外部工具的副作用。
-本次权限边界调整已通过合成桥接与临时 Git 仓库测试，真实宿主运行未重新验证。
+Worktree 为写入事项提供单独的 Git 工作目录，文件改动留在该目录。Worker 的操作范围由事项和
+用户授权决定。
+
+自动调度使用固定阶段图
+`analysis → design → pre_implementation_verification → implementation → verification`。当前阶段的
+`in_scope` 事项全部进入终态后，可选的阶段规划器会生成下一阶段草稿；草稿只保存在阶段闸门中，
+不会直接派发。用户确认“批准并继续”后，草稿才材料化为下一阶段事项并恢复调度。规划器可以
+关闭或在失败后重试；等待计划、等待批准和等待人工处理分别显示为独立状态。verification
+至少需要一条带验收证据的 completed 事项，全部取消或跳过不会显示目标完成。
+
+历史重写、强制推送、删除、发布和部署等动作即使来自模型建议，也会自动进入事项审批门。
+批准按钮位于原阶段事项卡片中；点击后在“目标与待办”栏内展开范围输入框，高风险动作还要勾选
+不可逆影响确认。这里不另建待审批栏目或浏览器原生弹框。批准后建议事项提升为 `in_scope`，
+审批阻塞解除并恢复原调度流程。L0 只读执行明确显示无 worktree，L1 写入才创建并展示 worktree。
 
 ### 项目空间
 
@@ -121,7 +165,7 @@ worktree 有变化时，页面会要求重新生成。
 | WorkBuddy Local | 从本地 SQLite 和 JSONL 获取会话目录，按目录建议项目，规则手动指定。 |
 | Cursor Cloud、GitHub Copilot Tasks、WorkBuddy Cloud | 可为绑定的远程会话手选本机项目和来源。远程目录保留为会话信息。 |
 
-项目空间是本机同源功能。托管面板会提供入口打开本机页面。适用的规则和手选资料的文本、
+项目空间仅在本机同源页面使用。适用的规则和手选资料的文本、
 相对路径及适用范围会在文件和请求大小上限内传给配置的润色模型。开启上下文选项时，
 润色还会使用选中会话的上下文。续接会使用会话历史。Sidecar 限制跨目录的引用和符号链接，
 并在链接 worktree 中仅发现当前 checkout 的规则。环境变量、启动参数、Desktop 特殊行为、
@@ -180,13 +224,12 @@ prompt-sidecar/
 │   ├── claude_rule_loads.py      # 可选的 Claude 规则加载记录 hook
 │   └── mcp_server.py             # 豆包工作使用的只读 stdio MCP 服务
 ├── frontend/
-│   ├── index.html                # 本机页面与托管面板共用入口
+│   ├── index.html                # 本机页面入口
 │   ├── app.js                    # 面板交互、接入向导与 API 请求
 │   ├── theme.js                  # 主题偏好与切换
 │   ├── styles.css
 │   ├── favicon.svg
 │   └── prompt-flow.svg
-├── extension/                    # Chrome / Edge 侧边栏扩展，嵌入托管面板
 ├── dsh-plugin/prompt-sidecar-bridge/ # DSH 宿主内的 HTTP 桥接插件
 ├── claude-plugin/                # Claude 插件描述、hook 和会话 socket 登记脚本
 ├── workbuddy-extension/prompt-sidecar-workbuddy/
@@ -204,7 +247,6 @@ prompt-sidecar/
 │   ├── generate_launch_agent.py  # 生成本机 plist
 │   ├── install-local.sh          # macOS 安装与更新
 │   ├── setup-claude-inbox.sh     # 配置 Claude 会话登记 hook
-│   ├── package_extension.sh      # Side Panel zip 打包
 │   ├── package_workbuddy_extension.mjs # WorkBuddy 扩展打包与签名
 │   ├── check.sh                  # 本地检查入口，创建独立临时工作区
 │   ├── with-temp.mjs             # 在独立临时工作区中执行开发命令
@@ -215,14 +257,14 @@ prompt-sidecar/
 │   └── prompt_sidecar_mcp.py     # MCP 旧启动路径的兼容入口
 ├── requirements/test.txt         # Python 测试依赖
 ├── tests/                        # 后端、前端、桥接和脚本回归测试
-├── .github/workflows/            # 完整检查、Pages 部署与侧边栏扩展打包
+├── .github/workflows/            # 完整仓库检查
 ├── .githooks/pre-push            # 推送前检查
 ├── .gitignore
 └── README.md
 ```
 
-`backend/server.py` 直接提供 `frontend/` 的静态资源；Pages 工作流也以 `frontend/`
-为发布目录。WorkBuddy 扩展的说明和测试随扩展源码放置。
+`backend/server.py` 直接提供 `frontend/` 的静态资源；项目只通过 `127.0.0.1:9876`
+访问 Sidecar 页面。WorkBuddy 扩展的说明和测试随扩展源码放置。
 
 本机还可能有以下目录；Git 忽略规则以 `.gitignore` 为准：
 
@@ -230,7 +272,7 @@ prompt-sidecar/
 | --- | --- | --- |
 | `docs/` | 本地方案、计划和审计材料 | 已忽略；其他 checkout 不保证存在 |
 | `memory/` | 本项目的本地记忆资料 | 已忽略；按需存在 |
-| `design/prototypes/` | 本地交互原型与设计评审材料 | 已忽略；不进入公开仓库或 Pages |
+| `design/prototypes/` | 本地交互原型与设计评审材料 | 已忽略；不进入公开仓库或发布包 |
 | `public/prototypes/` | 本地原型材料 | 已忽略；与设计原型分开 |
 | `dist/` | 侧边栏 zip、WorkBuddy 发布文件和组装后的提交包 | 已忽略；由源码与发布材料生成 |
 | `.local/tmp/` | 每次检查、开发命令和 WorkBuddy 打包的独立临时工作区 | 已忽略；命令结束时定向清理 |
@@ -347,8 +389,8 @@ Sidecar 从各 Agent 的原有存储读取历史，当前没有单独落盘的�
 ### 浏览器状态与内存缓存
 
 浏览器使用 `localStorage` 保存润色模型选择、主题、接入向导状态、提示词用户标识、
-最近会话展示数量上限和手动粘贴的 fallback context。它们按页面来源隔离，
-本机页面与托管页面不会自动共享。清理站点数据会清除这些值，fallback context
+最近会话展示数量上限和手动粘贴的 fallback context。它们按本机页面的 origin 隔离；
+清理站点数据会清除这些值，fallback context
 中的文本也会随之丢失；后端的提示词 profile 不受影响。
 
 草稿、生成结果和项目选择主要保存在当前页面状态中；刷新后需重新生成草稿。
@@ -430,103 +472,21 @@ node scripts/with-temp.mjs -- node tests/test_dsh_token.js
 推送前扫描需要 `gitleaks`。前端使用原生 JavaScript，无需 npm 安装或构建。
 OpenClaw 桥额外需要提供 `websockets.sync` 的 `websockets` 包。
 
-新克隆后，在项目根目录运行以下命令以前台方式启动：
+## 运行边界
+
+- **Prompt Sidecar Local**：只监听 `127.0.0.1:9876`，负责本机页面、Bridge 和会话访问。
+- **Prompt Sidecar Bridge**：Codex、DSH、Claude 等 Agent 的会话读取和发送适配器。
+- Sidecar 不维护公网面板、托管域名或浏览器侧边栏发布物。
+
+`backend/server.py` 直接提供 `frontend/` 静态资源。新克隆后在项目根目录运行：
 
 ```bash
 python3 backend/server.py
 ```
 
-打开：`http://127.0.0.1:9876`
-
-## 产品边界
-
-- **Prompt Sidecar Web**：部署在 GitHub Pages 的静态面板，不读取用户文件。
-- **Prompt Sidecar Local**：监听 `127.0.0.1:9876` 的本机连接器，负责 Bridge 和会话。
-- **Prompt Sidecar Side Panel**：Chrome / Edge Manifest V3 扩展，嵌入 Web 面板。
-- **Prompt Sidecar Bridge**：Codex、DSH、Claude 等 Agent 的会话读取和发送适配器。
-
-网页本身不能直接访问用户电脑中的 Agent 文件，因此仍需安装并启动 Prompt Sidecar
-Local。Web、Local 和 Side Panel 是独立发布物；更新前端会重新部署 Web，更新后端需要
-重启用户电脑上的 Local。
-
-### Side Panel 扩展
-
-`extension/` 是 Chromium Manifest V3 扩展。它通过 `side_panel.default_path` 打开本地
-扩展页，再嵌入 `https://app.promptsidecar.com/`。侧边栏页面的请求来源是独立域名，
-因此继续使用现有 loopback CORS 和 Allowlist。
-
-开发版安装：
-
-1. 打开 Chrome 的 `chrome://extensions` 或 Edge 的 `edge://extensions`。
-2. 开启开发者模式。
-3. 选择“加载已解压的扩展程序”，指向仓库的 `extension/`。
-4. 点击工具栏中的 Prompt Sidecar，或使用扩展菜单打开侧边栏。
-
-生成 zip：
-
-```bash
-./scripts/package_extension.sh
-# dist/prompt-sidecar-side-panel.zip
-```
-
-打包脚本只包含显式列出的运行文件，并拒绝符号链接；放入 `extension/` 的日志、
-会话记录等额外文件不会进入 zip。新增运行资源时须同步更新脚本中的文件白名单。
-
-推送 `extension/**` 后，`.github/workflows/package-extension.yml` 会验证并生成可下载的
-Actions artifact。扩展或打包脚本变更也会触发 Pages 部署，将 zip 发布到
-`https://app.promptsidecar.com/prompt-sidecar-side-panel.zip`，接入向导提供直接
-下载。当前版本尚未提交 Chrome Web Store 或 Edge Add-ons，正式商店安装仍是 **未验证**。
-
-如果面板和连接器使用不同端口，可以通过 `api` 查询参数指定本机 API，例如：
-
-```text
-https://app.promptsidecar.com/?api=http%3A%2F%2F127.0.0.1%3A9876
-```
-
-`api` 只接受 HTTP(S) loopback 地址；未指定时，本机页面使用当前来源，远程 HTTPS 面板
-默认尝试 `http://127.0.0.1:9876`。面板启动时先请求 `/api/bootstrap`，确认本机连接器
-在线后再读取桥接和会话。
-
-本机连接器默认只允许独立面板域 `https://app.promptsidecar.com`。自部署面板需要在
-`config/sidecar.config.json` 的 `panel.allowed_origins` 中加入完整来源，或设置环境变量：
-
-```bash
-PROMPT_SIDECAR_ALLOWED_ORIGINS=https://sidecar.example.com \
-    python3 backend/server.py
-```
-
-来源必须是完整的 `http` 或 `https` origin，不包含路径、查询参数或凭据。连接器只监听
-loopback；允许的 HTTPS 来源只能访问本机连接器，历史会话不会因为打开面板而自动上传到
-Prompt Sidecar 服务端。
-
-#### GitHub Pages 部署
-
-仓库提供 `.github/workflows/deploy-pages.yml`，会把 `frontend/` 发布为 GitHub Pages
-静态站点。工作流运行成功后，在仓库 Settings → Pages 中确认 Source 使用 GitHub
-Actions。
-
-项目子域名 `https://wln-na.github.io/prompt-sidecar/` 与同一 GitHub 账号下的其他
-Pages 项目共享 origin，不能作为本机连接器的默认信任来源。生产面板应在 Pages 的
-Custom domain 中绑定独立域名 `app.promptsidecar.com`，并在域名服务商添加 CNAME 记录；
-本机连接器默认只信任这个独立 origin。仅提交 `CNAME` 文件不会自动完成自定义域名配置。
-若确实要使用共享 Pages origin，必须显式加入本机 `panel.allowed_origins`，并了解该
-origin 下的其他页面也能访问 loopback API。
-
-自定义域名的 DNS 记录示例：
-
-```text
-app  CNAME  wln-na.github.io
-```
-
-DNS 生效后再开启 Enforce HTTPS，并用下面的命令验证：
-
-```bash
-dig +short app.promptsidecar.com CNAME
-curl -I https://app.promptsidecar.com/
-```
-
-公网面板部署和本机连接器是两件事。更新 `frontend/` 后需要重新运行 GitHub Actions；
-更新 `backend/server.py` 后需要重启每台用户电脑上的本机连接器。
+打开 `http://127.0.0.1:9876/` 即可使用。也可以使用后面的 macOS LaunchAgent
+启动方式。页面与 API 同源，不需要配置公网 origin；`panel.allowed_origins` 默认为空，
+只接受 loopback 同源访问。
 
 以上及后续命令均从项目根目录执行。前台自定义端口使用
 `python3 backend/server.py --port 9876`；macOS 常驻服务使用
@@ -541,7 +501,7 @@ macOS 用户可以下载并运行 `scripts/install-local.sh`。安装器会：
 
 1. 检测或下载稳定源码副本到 `~/Library/Application Support/PromptSidecar/`。
 2. 启动现有 LaunchAgent，默认监听 `127.0.0.1:9876`。
-3. 把安装方式、版本和时间写入用户级安装状态文件，供 Web 首次接入向导读取。
+3. 把安装方式、版本和时间写入用户级安装状态文件，供本机页面首次接入向导读取。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wln-na/prompt-sidecar/main/scripts/install-local.sh \
@@ -558,7 +518,7 @@ Claude、DSH 等已配置 Bridge 仍可工作。其他平台目前仍需从源�
 
 ### 首次接入向导
 
-首次打开 Web 面板会进入“接入向导”：
+首次打开本机页面会进入“接入向导”：
 
 1. 请求 `/api/bootstrap` 检测 Local 是否运行。
 2. 请求 `/api/install-status` 显示安装方式、版本和配置路径。
@@ -604,8 +564,27 @@ HTTP 重定向；代理需要配置最终 endpoint，不能依赖重定向转发
 Codex `config.toml`。
 
 服务用于本机单用户场景。GET 和 POST 都校验本机来源及浏览器同源请求，
-静态服务仅暴露 `frontend/` 中的页面资源。
-公开源代码不等于部署公网服务；当前没有多用户身份认证或公网部署流程。
+静态服务仅暴露 `frontend/` 中的页面资源。项目不包含公网面板、多用户认证或远程部署流程。
+
+### 模型代理 504 排查
+
+润色和下一步分析默认向 Provider 的 `/responses` 发送 `stream: true`，由后端读取
+`text/event-stream`，拼接 `response.output_text.delta`，并在收到 `response.completed`
+或 `[DONE]` 后返回完整文本。浏览器使用的 `/api/polish` 和 `/api/next-step` 仍返回最终
+JSON，因此当前不提供前端实时输出。
+
+流式响应会处理 `response.failed`、`response.incomplete`、`error`、无效事件 JSON 和在完成
+事件前中断的流。Provider 返回普通 `application/json` 时继续走非流式解析；调用方也可用
+`stream=false` 明确请求旧的 JSON 路径。流式连接使用 180 秒事件空闲超时和 300 秒总时限，
+非流式路径保留 90 秒读取超时。
+
+出现 `Model proxy returned HTTP 504` 时，先查看本地模型代理日志和请求记录，区分
+Sidecar 到本地代理、代理到上游两段。用同一模型分别发送最小提示和触发失败的完整提示，
+记录 HTTP 状态、耗时及输入/输出 token；最小提示正常而完整提示稳定超时，通常说明鉴权和
+代理入口正常，问题在上游时延、上游限制或请求规模，不应先改桥接配置或会话 ID。
+
+缩小上下文、补充方向或切换模型只能用于定位和临时绕行，不构成根因修复。源码更新后需
+重启常驻服务，`config.toml` 中的 Provider 和模型配置会在后续调用时重新读取。
 
 ## 启停
 
@@ -669,8 +648,8 @@ PYTHON_BIN=.venv/bin/python bash scripts/check.sh
 ```
 
 当前没有仓库级 formatter 或 linter 配置。`.github/workflows/check.yml` 在 push、
-pull request 和手动触发时运行同一个 `scripts/check.sh`；Pages 部署和扩展打包仍由另外
-两个工作流负责。CI 通过不能替代真实宿主、浏览器或发布环境验收。
+pull request 和手动触发时运行同一个 `scripts/check.sh`。CI 通过不能替代真实宿主、
+浏览器或发布环境验收。
 
 ## Bridge Registry
 
@@ -800,8 +779,11 @@ health 为准。
   避免线程只存在于已退出的 App Server 进程；模型目录只表示可选模型，不保证远端配额可用
 - 右侧面板路由可以提供绑定候选，最终仍落到显式的
   `source=codex` + `session_id`
-- 回写：`codex queue --thread <id> --message <润色结果>`（只支持排队）；自动调度新建的
-  Worker 会附加 `--resume`，并在需要时启动本地 App Server daemon
+- 回写：普通发送和自动调度默认使用
+  `codex queue --thread <id> --message <润色结果> --resume`（只支持排队），
+  并在需要时启动本地 App Server daemon，让新建或未运行的会话能够消费队列。
+  队列回执只表示已排队，不能证明消息已进入执行轮次；界面单独提示唤醒失败，
+  此时消息仍在队列中，不应重复发送
 - 也可用 `CODEX_HOME` 环境变量覆盖 home；回写路径同样跟随它
 
 ### DSH
@@ -1043,7 +1025,9 @@ CLI 与桌面 App）合并成一个平台，其下方出现渠道筛选 chip，�
 `analysis_mode` 固定为 `structured_extraction`，`missing_fields` 列出缺失字段。
 
 如果模型只返回旧格式的纯文本，原润色结果仍可用，但 `draft_analysis.status` 会是
-`unavailable`，不会把未确认信息伪装成已提取结果。当前没有输入类型选择器或五类字段编辑器。
+`unavailable`，不会把未确认信息伪装成已提取结果。页面在「撰写草稿」栏目的润色按钮下方展示输入类型、
+五类字段、来源、缺失字段、待确认问题和假设；当前仍没有输入类型选择器、五类字段编辑器，
+也不会自动把缺失信息写回草稿。
 
 ## 提示词配置
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -19,7 +20,7 @@ _RISK_ORDER = {RiskLevel.L0: 0, RiskLevel.L1: 1, RiskLevel.L2: 2, RiskLevel.L3: 
 _HARD_ACTIONS = {
     "publish", "merge", "push", "delete", "deploy", "release", "credential",
     "credentials", "permission", "permissions", "billing", "payment",
-    "external_message", "send_external",
+    "external_message", "send_external", "rewrite", "force_push", "reset",
 }
 _WRITE_ACTIONS = {
     "edit", "write", "create", "modify", "patch", "apply_patch", "rename",
@@ -54,6 +55,14 @@ def _strings(value: object) -> list[str]:
     return list(dict.fromkeys(
         item.strip() for item in value if isinstance(item, str) and item.strip()
     ))
+
+
+def _action_tokens(value: object) -> set[str]:
+    tokens: set[str] = set()
+    for action in _strings(value):
+        normalized = action.casefold().replace("-", "_")
+        tokens.update(re.findall(r"[a-z][a-z0-9_]*", normalized))
+    return tokens
 
 
 def _risk(value: object, default: RiskLevel) -> RiskLevel:
@@ -111,7 +120,7 @@ class PolicyEngine:
         return self.decide(run, task, item).as_dict()
 
     def decide(self, run: dict, task: dict, item: dict) -> PolicyDecision:
-        actions = {value.casefold() for value in _strings(item.get("actions"))}
+        actions = _action_tokens(item.get("actions"))
         write_paths = _strings(item.get("write_paths"))
         roots = self.allowed_write_roots
         if roots is None:
@@ -151,7 +160,11 @@ class PolicyEngine:
                 reason = "write path is outside the approved roots"
             else:
                 derived = RiskLevel.L1
-                reason = "isolated worktree write"
+                reason = (
+                    "project directory write"
+                    if (run.get("policy") or {}).get("worker_mode") == "shared"
+                    else "isolated worktree write"
+                )
         reported = _risk(item.get("risk_level"), RiskLevel.L0)
         level = _highest(derived, reported)
 
@@ -159,6 +172,8 @@ class PolicyEngine:
             allowed, approval, auto_accept = True, False, True
         elif level is RiskLevel.L1:
             allowed, approval, auto_accept = True, False, bool(auto_accept_l1)
+        elif item.get("approval_status") == "approved":
+            allowed, approval, auto_accept = True, False, False
         else:
             allowed, approval, auto_accept = False, True, False
         return self._decision(

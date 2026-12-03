@@ -1,8 +1,6 @@
 {
     "panel": {
-        "allowed_origins": [
-            "https://app.promptsidecar.com"
-        ]
+        "allowed_origins": []
     },
     "orchestrator": {
         "poll_interval_seconds": 1.0

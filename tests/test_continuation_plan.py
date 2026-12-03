@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import sqlite3
 import stat
 import sys
@@ -201,6 +202,44 @@ class PlanTests(unittest.TestCase):
         )
         return self.item(key)
 
+    def test_skip_empty_stages_keeps_future_items_and_records_the_reason(self) -> None:
+        self.reconcile([row("A", stage="pre_implementation_verification")], stage="analysis")
+        with self.assertRaisesRegex(ValueError, "原因"):
+            self.update("skip_stage")
+        task = self.update("skip_stage", reason="已有明确目标")
+        self.assertEqual(task["stage"], "design")
+        task = self.update("skip_stage", reason="无需新增设计")
+        self.assertEqual(task["stage"], "pre_implementation_verification")
+        self.assertEqual(task["stage_history"][-1]["status"], "skipped")
+        self.assertEqual(task["stage_history"][-1]["reason"], "无需新增设计")
+        self.assertEqual(task["items"][0]["status"], "pending")
+        with self.assertRaisesRegex(ValueError, "没有待执行事项"):
+            self.update("skip_stage", reason="不能绕过待办")
+
+    def test_final_verification_cannot_be_skipped(self) -> None:
+        self.reconcile(stage="verification", stage_quote="Verification passed.")
+        task = active_task(self.ledger)
+        task.update(stage="verification", stage_entry={"stage": "verification", "approved": True})
+        self.ledger = self.store.save(SCOPE, "session", self.ledger, self.ledger["version"])
+        with self.assertRaisesRegex(ValueError, "非最终阶段"):
+            self.update("skip_stage", reason="无验收证据")
+
+    def test_write_commands_are_optional_in_new_and_saved_plans(self) -> None:
+        task = self.reconcile([
+            row("A", write_paths=[".git/"]),
+            row("B", write_paths=["backend/module.py"], verification_commands=[["pytest"]]),
+            row("C"),
+        ])
+        items = {item["key"]: item for item in task["items"]}
+        self.assertEqual(items["A"]["verification_commands"], [])
+        self.assertEqual(items["B"]["verification_commands"], [["pytest"]])
+        self.assertEqual(items["C"]["verification_commands"], [])
+        old_ledger = copy.deepcopy(self.ledger)
+        active_task(old_ledger)["items"][0].pop("verification_commands")
+        self.store.save(SCOPE, "old-session", old_ledger, 0)
+        old = active_task(self.manager.get(SCOPE, "old-session"))
+        self.assertEqual(old["items"][0]["verification_commands"], [])
+
     def test_initial_ledger_and_user_id_passthrough(self) -> None:
         self.assertEqual(self.ledger, {"version": 0, "active_task_id": "", "tasks": []})
         self.reconcile([row("A")])
@@ -222,7 +261,19 @@ class PlanTests(unittest.TestCase):
 
     def test_new_activates_independent_task_and_manual_activate_restores_old(self) -> None:
         old = copy.deepcopy(self.reconcile([row("A")]))
-        new = self.reconcile([row("B")], task_relation="new", goal="Different goal")
+        anchor = {
+            **ANCHOR,
+            "turn_id": "turn-new",
+            "user_request": "这是一个新任务：Different goal",
+        }
+        self.ledger = self.manager.reconcile(
+            SCOPE, "session", {
+                "task_relation": "new", "task_relation_quote": "这是一个新任务",
+                "goal": "Different goal", "items": [row("B")],
+            },
+            anchor, "rev-new", self.ledger["version"],
+        )
+        new = active_task(self.ledger)
         self.assertNotEqual(old["id"], new["id"])
         archived = self.ledger["tasks"][0]
         self.assertEqual(archived["id"], old["id"])
@@ -276,17 +327,21 @@ class PlanTests(unittest.TestCase):
         selected = selectable_items(active_task(self.ledger))
         self.assertEqual([item["key"] for item in selected], ["E"])
 
-    def test_suggested_items_allow_drafts_and_send_authorizes_without_changing_scope(self) -> None:
-        self.reconcile([row("A", source_quote="invented authorization", stage="design")])
+    def test_suggested_items_require_explicit_authorization_before_scope_changes(self) -> None:
+        self.reconcile([
+            row("A", source_quote="invented authorization", stage="implementation"),
+        ], stage="implementation", stage_quote=ANCHOR["user_request"])
         item = self.item("A")
         self.assertEqual(item["scope"], "suggested")
         self.assertEqual(item["source_basis"], "inferred")
         self.assertEqual(item["source_quote"], "")
         self.assertNotIn("authorized_by", item)
         self.assertEqual(selectable_items(active_task(self.ledger)), [item])
-        item = self.transition("A", "in_progress")
-        self.assertEqual((item["scope"], item["authorized_by"]), ("suggested", "user"))
-        self.assertEqual(active_task(self.ledger)["stage"], "design")
+        with self.assertRaises(ValueError):
+            self.transition("A", "in_progress")
+        item = self.transition("A", "in_progress", authorize_suggested=True)
+        self.assertEqual((item["scope"], item["authorized_by"]), ("in_scope", "user"))
+        self.assertEqual(active_task(self.ledger)["stage"], "implementation")
         self.assertEqual(active_task(self.ledger)["stage_status"], "in_progress")
 
     def test_assistant_quote_is_valid_source_but_not_user_authorization(self) -> None:
@@ -399,11 +454,12 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(any(event["action"] == "cancel" for event in self.item("A")["history"]))
         self.assertTrue(any(event["action"] == "cancel" for event in self.ledger["history"]))
 
-    def test_all_terminal_current_stage_items_complete_stage_status(self) -> None:
+    def test_all_terminal_current_stage_items_complete_without_future_recommendation(self) -> None:
         self.reconcile(
             [row("A", stage="design"), row("B", stage="design"),
              row("C", stage="implementation", scope="suggested")],
             stage="design", stage_status="in_progress",
+            stage_quote=ANCHOR["user_request"],
         )
         self.update("cancel", "A", reason="No longer needed")
         self.assertEqual(active_task(self.ledger)["stage_status"], "in_progress")
@@ -411,7 +467,7 @@ class PlanTests(unittest.TestCase):
         task = active_task(self.ledger)
         self.assertEqual(task["stage"], "design")
         self.assertEqual(task["stage_status"], "completed")
-        self.assertEqual(task["recommended_item_id"], self.item("C")["id"])
+        self.assertEqual(task["recommended_item_id"], "")
 
     def test_terminal_items_clear_active_blocker_but_keep_history(self) -> None:
         self.reconcile(
@@ -435,7 +491,7 @@ class PlanTests(unittest.TestCase):
     def test_user_reorder_priority_dependencies_and_actual_recommendation_match(self) -> None:
         self.reconcile([
             row("A", priority=3), row("B", kind="verification", priority=2),
-            row("C", kind="proposal", stage="design", priority=1),
+            row("C", kind="proposal", priority=1),
             row("D", depends_on=["A"], priority=1),
         ])
         self.assertEqual(active_task(self.ledger)["recommended_item_id"], self.item("C")["id"])
@@ -458,21 +514,30 @@ class PlanTests(unittest.TestCase):
                 self.update("reorder", order=order)
         self.assertEqual(self.manager.get(SCOPE, "session"), before)
 
-    def test_stage_completion_never_hides_pending_work_and_next_stage_is_recommended(self) -> None:
-        self.reconcile([row("A")], stage_status="completed")
+    def test_future_stage_work_does_not_become_current_recommendation(self) -> None:
+        self.reconcile([row("A")], stage="analysis", stage_status="completed")
         self.assertEqual(active_task(self.ledger)["stage_status"], "in_progress")
         self.update("complete", "A", evidence="Verified build")
         task = self.reconcile([row("B", kind="proposal", stage="design", scope="suggested")],
                               stage_status="completed")
         self.assertEqual(task["stage_status"], "completed")
-        self.assertEqual(task["recommended_item_id"], self.item("B")["id"])
-        self.transition("B", "in_progress")
-        self.assertEqual(active_task(self.ledger)["stage"], "design")
+        self.assertEqual(task["recommended_item_id"], "")
+        self.assertIn("暂无可执行事项", task["selection_reason"])
+        with self.assertRaises(ValueError):
+            self.transition("B", "in_progress")
+        self.assertEqual(active_task(self.ledger)["stage"], "analysis")
 
     def test_constraints_expire_by_turn_and_stage_but_history_remains(self) -> None:
-        self.reconcile([row("A", stage="design")], constraints=["Only analyze this turn"])
+        self.reconcile(
+            [row("A", stage="design")], stage="analysis",
+            constraints=["Only analyze this turn"],
+        )
         self.assertEqual(active_task(self.ledger)["constraints_scope"], "turn")
-        self.transition("A", "in_progress")
+        self.ledger = self.manager.reconcile(
+            SCOPE, "session",
+            {"task_relation": "same", "stage": "design", "stage_status": "in_progress"},
+            {**ANCHOR, "user_request": "开始设计"}, "rev-stage", self.ledger["version"],
+        )
         self.assertEqual(active_task(self.ledger)["constraints"], [])
         self.assertEqual(active_task(self.ledger)["constraint_history"][0]["text"],
                          "Only analyze this turn")
@@ -486,12 +551,17 @@ class PlanTests(unittest.TestCase):
 
     def test_persistent_constraints_survive_turns_and_stage_changes(self) -> None:
         self.reconcile(
-            [row("A", stage="analysis")],
+            [row("A", stage="design")],
+            stage="analysis",
             constraints=["Only analyze this turn"],
             persistent_constraints=["Do not publish"],
         )
         self.assertEqual(active_task(self.ledger)["persistent_constraints"], ["Do not publish"])
-        self.transition("A", "in_progress")
+        self.ledger = self.manager.reconcile(
+            SCOPE, "session",
+            {"task_relation": "same", "stage": "design", "stage_status": "in_progress"},
+            {**ANCHOR, "user_request": "开始设计"}, "rev-stage", self.ledger["version"],
+        )
         task = active_task(self.ledger)
         self.assertEqual(task["constraints"], [])
         self.assertEqual(task["persistent_constraints"], ["Do not publish"])
@@ -548,7 +618,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.item("A")["blocker"], "Credentials unavailable")
         self.assertEqual(self.item("A")["blocker_basis"], "explicit")
 
-    def test_stage_change_uses_evidence_and_rejects_unsupported_advance(self) -> None:
+    def test_stage_change_requires_a_stage_gate_even_with_evidence(self) -> None:
         self.reconcile([row("A")], stage="analysis", stage_status="completed")
         self.assertEqual(active_task(self.ledger)["stage"], "analysis")
         self.ledger = self.manager.reconcile(
@@ -566,7 +636,25 @@ class PlanTests(unittest.TestCase):
             {**ANCHOR, "turn_id": "turn-3", "final_result": "Design completed."},
             "rev-3", self.ledger["version"],
         )
-        self.assertEqual(active_task(self.ledger)["stage"], "design")
+        task = active_task(self.ledger)
+        self.assertEqual(task["stage"], "analysis")
+        self.assertTrue(any(
+            event["action"] == "stage_change_ignored" for event in task["history"]
+        ))
+
+    def test_new_task_without_stage_evidence_starts_at_analysis(self) -> None:
+        anchor = {
+            "turn_id": "turn-unproven-stage",
+            "user_request": "Continue the current task.",
+            "final_result": "A generic summary without stage evidence.",
+        }
+        self.ledger = self.manager.reconcile(
+            SCOPE, "session", {
+                "task_relation": "new", "goal": "Continue the current task.",
+                "stage": "verification", "items": [],
+            }, anchor, "rev-unproven-stage", 0,
+        )
+        self.assertEqual(active_task(self.ledger)["stage"], "analysis")
 
     def test_premature_next_stage_is_clamped_to_completed_evidence_stage(self) -> None:
         anchor = {
@@ -593,7 +681,7 @@ class PlanTests(unittest.TestCase):
         )
         task = active_task(self.ledger)
         self.assertEqual(task["stage"], "implementation")
-        self.assertEqual(task["stage_status"], "completed")
+        self.assertEqual(task["stage_status"], "in_progress")
         self.assertEqual(task["constraints"], ["本轮只做核验，不执行发布。"])
         self.assertEqual(task["persistent_constraints"], ["不得修改生产配置。"])
 
@@ -624,7 +712,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(task["stage"], "verification")
         self.assertEqual(task["stage_status"], "in_progress")
 
-    def test_completed_verification_quote_advances_to_verification(self) -> None:
+    def test_completed_verification_quote_does_not_complete_empty_stage(self) -> None:
         anchor = {
             "turn_id": "turn-completed-verification",
             "user_request": "继续处理当前任务。",
@@ -645,7 +733,7 @@ class PlanTests(unittest.TestCase):
         )
         task = active_task(self.ledger)
         self.assertEqual(task["stage"], "verification")
-        self.assertEqual(task["stage_status"], "completed")
+        self.assertEqual(task["stage_status"], "in_progress")
 
     def test_future_conditional_stage_does_not_advance_current_stage(self) -> None:
         anchor = {
@@ -667,6 +755,14 @@ class PlanTests(unittest.TestCase):
         )
         task = active_task(self.ledger)
         self.assertEqual(task["stage"], "design")
+
+    def test_unknown_item_stage_is_blocked_not_dispatched(self) -> None:
+        self.reconcile([row("A", stage="not-a-stage")])
+        item = self.item("A")
+        self.assertEqual(item["stage"], "not-a-stage")
+        self.assertEqual(item["status"], "blocked")
+        self.assertEqual(item["blocker_kind"], "invalid_stage")
+        self.assertEqual(selectable_items(active_task(self.ledger)), [])
 
     def test_incidental_later_verification_does_not_advance_stage(self) -> None:
         anchor = {
@@ -740,6 +836,170 @@ class PlanTests(unittest.TestCase):
         loaded = self.manager.get(SCOPE, "legacy")
         self.assertEqual([task["task_status"] for task in loaded["tasks"]], ["active", "archived"])
         self.assertEqual(loaded["tasks"][1]["items"][0]["status"], "pending")
+        active = loaded["tasks"][0]
+        self.assertEqual(active["stage"], "analysis")
+        self.assertEqual(active["stage_graph_version"], 2)
+        self.assertEqual(active["items"][0]["stage"], "analysis")
+        self.assertTrue(active["stage_entry"]["approved"])
+        reconciled = self.manager.reconcile(
+            SCOPE, "legacy", {
+                "task_relation": "same", "stage": "analysis",
+                "items": [{"key": "current-item", "title": "当前事项"}],
+            }, ANCHOR, "legacy-revision", loaded["version"],
+        )
+        self.assertEqual(active_task(reconciled)["stage"], "analysis")
+
+    def test_legacy_high_risk_blocked_item_is_migrated_to_approval_gate(self) -> None:
+        legacy = {
+            "active_task_id": "task-risk",
+            "tasks": [{
+                "id": "task-risk",
+                "goal": "Rewrite remote history",
+                "stage": "implementation",
+                "stage_status": "in_progress",
+                "items": [{
+                    "id": "item-rewrite",
+                    "key": "rewrite",
+                    "title": "执行远程 dev 历史重写",
+                    "stage": "implementation",
+                    "scope": "suggested",
+                    "status": "blocked",
+                    "actions": ["rewrite", "push"],
+                    "blocker": "等待用户明确授权历史重写和强制推送",
+                    "requires_approval": False,
+                    "approval_status": "not_required",
+                }],
+            }],
+        }
+        self.store.save(SCOPE, "legacy-risk", legacy, 0)
+
+        item = active_task(self.manager.get(SCOPE, "legacy-risk"))["items"][0]
+
+        self.assertTrue(item["requires_approval"])
+        self.assertEqual(item["approval_status"], "pending")
+        self.assertEqual(item["blocker_kind"], "approval")
+        self.assertEqual(active_task(self.manager.get(SCOPE, "legacy-risk"))[
+            "stage_graph_version"
+        ], 2)
+
+    def test_high_risk_command_phrases_force_approval(self) -> None:
+        proposal = {
+            "task_relation": "same", "goal": "Protect remote history",
+            "goal_basis": "explicit", "stage": "implementation",
+            "stage_quote": "执行历史重写",
+            "stage_status": "in_progress",
+            "items": [
+                {
+                    "key": phrase.replace(" ", "-"),
+                    "title": phrase,
+                    "stage": "implementation",
+                    "scope": "in_scope",
+                    "actions": [phrase],
+                    "source_quote": "执行历史重写",
+                }
+                for phrase in (
+                    "git push --force", "git reset --hard", "delete remote branch",
+                )
+            ],
+        }
+        ledger = self.manager.reconcile(
+            SCOPE, "risk-phrases", proposal,
+            {
+                "turn_id": "turn-risk", "user_request": "执行历史重写",
+                "final_result": "等待授权",
+            },
+            "risk-phrases-revision", 0,
+        )
+        task = active_task(ledger)
+        self.assertTrue(all(item["requires_approval"] for item in task["items"]))
+        self.assertTrue(all(item["approval_status"] == "pending" for item in task["items"]))
+
+    def test_graph_v1_pending_design_to_implementation_gate_is_invalidated(self) -> None:
+        legacy = {
+            "active_task_id": "task-gate",
+            "tasks": [{
+                "id": "task-gate",
+                "goal": "Design then implement",
+                "stage": "design",
+                "stage_status": "completed",
+                "stage_graph_version": 1,
+                "stage_entry": {
+                    "stage": "design", "approved": True, "basis": "stage_gate",
+                },
+                "stage_gate": {
+                    "from_stage": "design",
+                    "to_stage": "implementation",
+                    "status": "awaiting_approval",
+                    "request_id": "stage-plan-old",
+                },
+                "items": [{
+                    "id": "design-item", "key": "design",
+                    "title": "Design", "stage": "design",
+                    "scope": "in_scope", "status": "completed",
+                }],
+            }],
+        }
+        self.store.save(SCOPE, "legacy-gate", legacy, 0)
+
+        task = active_task(self.manager.get(SCOPE, "legacy-gate"))
+
+        self.assertEqual(task["stage_graph_version"], 2)
+        self.assertEqual(task["stage_gate"]["status"], "failed")
+        self.assertIn("阶段图", task["stage_gate"]["error"])
+        self.assertIn("pre_implementation_verification", task["stage_gate"]["error"])
+
+    def test_graph_v1_failed_gate_target_is_rewritten_to_adjacent_stage(self) -> None:
+        legacy = {
+            "active_task_id": "task-old-failed-gate",
+            "tasks": [{
+                "id": "task-old-failed-gate", "goal": "Design then verify",
+                "stage": "design", "stage_status": "completed",
+                "stage_graph_version": 1,
+                "stage_gate": {
+                    "from_stage": "design", "to_stage": "implementation",
+                    "status": "failed", "request_id": "old",
+                },
+                "items": [{
+                    "id": "design-item", "stage": "design", "scope": "in_scope",
+                    "status": "completed", "completion_evidence": "design complete",
+                }],
+            }],
+        }
+        self.store.save(SCOPE, "old-failed-gate", legacy, 0)
+
+        task = active_task(self.manager.get(SCOPE, "old-failed-gate"))
+
+        self.assertEqual(task["stage_gate"]["status"], "failed")
+        self.assertEqual(
+            task["stage_gate"]["to_stage"], "pre_implementation_verification",
+        )
+        self.assertIn("旧阶段草稿目标不再相邻", task["stage_gate"]["error"])
+
+    def test_terminal_verification_discards_unactionable_stage_gate(self) -> None:
+        legacy = {
+            "active_task_id": "task-terminal-gate",
+            "tasks": [{
+                "id": "task-terminal-gate", "goal": "Finish verification",
+                "stage": "verification", "stage_status": "completed",
+                "stage_graph_version": 2,
+                "stage_gate": {
+                    "from_stage": "verification", "to_stage": "",
+                    "status": "failed", "request_id": "stale-terminal-gate",
+                    "error": "阶段图已升级：旧阶段草稿目标不再相邻，请重新生成 下一 阶段计划。",
+                },
+                "items": [{
+                    "id": "verified", "stage": "verification", "scope": "in_scope",
+                    "status": "completed", "completion_evidence": "verified",
+                }],
+            }],
+        }
+        self.store.save(SCOPE, "terminal-gate", legacy, 0)
+
+        task = active_task(self.manager.get(SCOPE, "terminal-gate"))
+
+        self.assertEqual(task["stage_gate"], {})
+        self.assertEqual(task["stage_gate_history"][-1]["status"], "retired")
+        self.assertIn("没有下一阶段", task["stage_gate_history"][-1]["reason"])
 
     def test_scheduler_parallel_hook_is_explicit_and_default_manual_behavior_is_unchanged(self) -> None:
         self.reconcile([row("A"), row("B")])
@@ -762,6 +1022,7 @@ class PlanTests(unittest.TestCase):
         item = self.item("A")
         self.assertEqual(item["actions"], ["edit", "test"])
         self.assertEqual(item["write_paths"], ["backend/server.py"])
+        self.assertEqual(item["verification_profile"], "code")
         self.assertEqual(item["risk_level"], "L0")
         self.assertEqual(item["verification_commands"], [["python3", "-m", "unittest"]])
         self.ledger = self.manager.reconcile(
@@ -781,6 +1042,7 @@ class PlanTests(unittest.TestCase):
         merged = self.item("A")
         self.assertEqual(merged["actions"], ["edit", "test", "read"])
         self.assertEqual(merged["write_paths"], ["backend/server.py", "frontend/app.js"])
+        self.assertEqual(merged["verification_profile"], "code")
         self.assertEqual(merged["verification_commands"], [
             ["python3", "-m", "unittest"], ["node", "--test"],
         ])
@@ -821,6 +1083,174 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(fix["status"], "pending")
         self.assertEqual(fix["blocker"], "")
         self.assertIn(fix["id"], {item["id"] for item in selectable_items(active_task(self.ledger))})
+
+    def test_high_risk_blocked_suggestion_requires_approval_and_unblocks_after_consent(self) -> None:
+        self.reconcile([
+            row(
+                "rewrite",
+                title="执行远程 dev 历史重写",
+                scope="suggested",
+                actions=["rewrite", "push", "verify"],
+                blocker="等待用户明确授权历史重写和强制推送",
+            ),
+        ], stage="implementation")
+        rewrite = self.item("rewrite")
+        self.assertTrue(rewrite["requires_approval"])
+        self.assertEqual(rewrite["approval_status"], "pending")
+        self.assertEqual(rewrite["blocker_kind"], "approval")
+        self.assertEqual(rewrite["scope"], "suggested")
+        self.assertNotIn(
+            rewrite["id"],
+            {item["id"] for item in selectable_items(active_task(self.ledger))},
+        )
+
+        self.update(
+            "approve", "rewrite", reason="用户批准具体范围",
+            risk_acknowledged=True,
+        )
+
+        approved = self.item("rewrite")
+        self.assertEqual(approved["scope"], "in_scope")
+        self.assertEqual(approved["approval_status"], "approved")
+        self.assertEqual(approved["status"], "pending")
+        self.assertEqual(approved["blocker"], "")
+        self.assertEqual(approved["authorized_by"], "user")
+
+    def test_stage_mismatched_high_risk_item_can_become_follow_up_task(self) -> None:
+        ledger = {
+            "active_task_id": "task-complete",
+            "tasks": [{
+                "id": "task-complete", "goal": "Finish verification",
+                "stage": "verification", "stage_status": "completed",
+                "stage_entry": {"stage": "verification", "approved": True},
+                "persistent_constraints": [
+                    "采用方案 A：不改写历史。", "禁止发布",
+                ],
+                "items": [{
+                    "id": "assessment", "key": "assessment", "title": "评估影响范围",
+                    "stage": "verification", "scope": "in_scope", "status": "completed",
+                    "depends_on": [], "completion_evidence": json.dumps({
+                        "summary": "评估证据：清理全部 ZIP 会重写 115/116 个提交",
+                    }, ensure_ascii=False),
+                }, {
+                    "id": "rewrite", "key": "rewrite", "title": "执行远程 dev 历史重写",
+                    "stage": "implementation", "scope": "suggested", "status": "blocked",
+                    "actions": ["rewrite", "push"], "requires_approval": True,
+                    "approval_status": "pending", "blocker": "等待用户明确授权",
+                    "blocker_kind": "approval", "depends_on": ["assessment"],
+                    "completion_criteria": ["历史重写完成"],
+                }],
+            }],
+        }
+        self.store.save(SCOPE, "session", ledger, 0)
+        self.ledger = self.manager.get(SCOPE, "session")
+        source_task = active_task(self.ledger)
+        source_item = next(item for item in source_task["items"] if item["key"] == "rewrite")
+
+        self.ledger = self.manager.update(
+            SCOPE, "session", expected_version=self.ledger["version"],
+            task_id=source_task["id"], action="extract_task", item_id=source_item["id"],
+            reason="把已越过阶段的动作转为独立后续任务",
+        )
+
+        new_task = active_task(self.ledger)
+        old_task = next(task for task in self.ledger["tasks"] if task["id"] == source_task["id"])
+        self.assertEqual(new_task["stage"], "implementation")
+        self.assertEqual(new_task["task_status"], "active")
+        self.assertEqual(old_task["task_status"], "archived")
+        self.assertEqual(
+            next(item for item in old_task["items"] if item["key"] == "rewrite")["status"],
+            "superseded",
+        )
+        self.assertEqual(len(new_task["items"]), 1)
+        extracted = new_task["items"][0]
+        self.assertEqual(extracted["title"], "执行远程 dev 历史重写")
+        self.assertEqual(extracted["scope"], "suggested")
+        self.assertEqual(extracted["approval_status"], "pending")
+        self.assertEqual(extracted["extracted_from_item_id"], source_item["id"])
+        self.assertEqual(
+            extracted["execution_evidence"][0]["summary"],
+            "评估证据：清理全部 ZIP 会重写 115/116 个提交",
+        )
+        self.assertEqual(new_task["persistent_constraints"], ["禁止发布"])
+
+        self.ledger = self.manager.update(
+            SCOPE, "session", expected_version=self.ledger["version"],
+            task_id=new_task["id"], action="approve", item_id=extracted["id"],
+            reason="用户批准新任务中的历史重写范围", risk_acknowledged=True,
+        )
+        approved = active_task(self.ledger)["items"][0]
+        self.assertEqual(approved["scope"], "in_scope")
+        self.assertEqual(approved["approval_status"], "approved")
+        self.assertEqual(approved["status"], "pending")
+        self.assertEqual(approved["approval_scope"], "用户批准新任务中的历史重写范围")
+        self.assertTrue(approved["risk_acknowledged"])
+
+    def test_legacy_extracted_task_links_source_evidence(self) -> None:
+        source_task = {
+            "id": "task-source", "goal": "Prepare rewrite", "stage": "verification",
+            "stage_status": "completed",
+            "stage_entry": {"stage": "verification", "approved": True},
+            "persistent_constraints": [
+                "采用方案 A：不清理历史中的 ZIP，也不改写历史。",
+                "禁止发布",
+            ],
+            "items": [{
+                "id": "assessment", "key": "assessment", "title": "评估影响范围",
+                "stage": "verification", "scope": "in_scope", "status": "completed",
+                "depends_on": [], "completion_evidence": json.dumps({
+                    "summary": "评估证据：清理全部 ZIP 会重写 115/116 个提交",
+                }, ensure_ascii=False),
+            }, {
+                "id": "rewrite-source", "key": "rewrite-source", "title": "执行历史重写",
+                "stage": "implementation", "scope": "suggested", "status": "superseded",
+                "actions": ["rewrite", "push"], "depends_on": ["assessment"],
+                "requires_approval": True, "approval_status": "pending",
+            }],
+        }
+        extracted_task = {
+            "id": "task-extracted", "goal": "Execute rewrite", "stage": "implementation",
+            "stage_status": "in_progress", "task_status": "active",
+            "stage_entry": {"stage": "implementation", "approved": True},
+            "persistent_constraints": [
+                "采用方案 A：不清理历史中的 ZIP，也不改写历史。",
+                "禁止发布",
+            ],
+            "items": [{
+                "id": "rewrite", "key": "rewrite", "title": "执行历史重写",
+                "stage": "implementation", "scope": "suggested", "status": "blocked",
+                "actions": ["rewrite", "push"], "depends_on": [],
+                "requires_approval": True, "approval_status": "approved",
+                "approved_by": "local", "approved_at": "2026-12-02T00:00:00Z",
+                "extracted_from_task_id": "task-source",
+                "extracted_from_item_id": "rewrite-source",
+                "completion_criteria": ["仅在获得明确授权后执行并验证远程结果。"],
+            }],
+        }
+        self.store.save(SCOPE, "legacy-session", {
+            "active_task_id": "task-extracted", "tasks": [source_task, extracted_task],
+        }, 0)
+        ledger = self.manager.get(SCOPE, "legacy-session")
+        task = active_task(ledger)
+        item = task["items"][0]
+        self.assertEqual(
+            item["execution_evidence"][0]["summary"],
+            "评估证据：清理全部 ZIP 会重写 115/116 个提交",
+        )
+        self.assertEqual(task["persistent_constraints"], ["禁止发布"])
+        self.assertEqual(item["approval_status"], "pending")
+        self.assertEqual(item["status"], "blocked")
+        self.assertEqual(item["blocker_kind"], "approval")
+
+    def test_high_risk_approval_requires_scope_and_irreversible_ack(self) -> None:
+        self.reconcile([row("rewrite", actions=["rewrite", "push"])])
+        rewrite = self.item("rewrite")
+        with self.assertRaises(ValueError):
+            self.manager.update(
+                SCOPE, "session", expected_version=self.ledger["version"],
+                task_id=active_task(self.ledger)["id"], action="approve",
+                item_id=rewrite["id"], reason="范围已批准",
+            )
 
     def test_successful_verification_skips_conditional_follow_up(self) -> None:
         self.reconcile([

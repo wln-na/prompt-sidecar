@@ -9,8 +9,9 @@ import sys
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 import server
@@ -823,6 +824,13 @@ class PromptSidecarTests(unittest.TestCase):
         self.assertNotIn('id="next-step-text"', index_html)
         self.assertLess(index_html.index('>OUTPUT<'), index_html.index('id="next-step-panel"'))
         self.assertIn("Enter 换行 · ⌘ / Ctrl + Enter 润色", index_html)
+
+    def test_frontend_plan_graph_asset_is_served(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        asset = root / "frontend" / "modules" / "plan_graph.js"
+        source = (root / "backend" / "http_transport.py").read_text(encoding="utf-8")
+        self.assertTrue(asset.is_file())
+        self.assertIn('"modules/plan_graph.js"', source)
 
     def test_frontend_declares_brand_favicon(self) -> None:
         project_root = Path(__file__).resolve().parents[1]
@@ -2268,6 +2276,145 @@ class SidecarConfigEndpointTests(unittest.TestCase):
         self.assertEqual(result["delivery"], "queued")
         self.assertIn("could not resume", result["resume_warning"])
 
+    @patch("server.CODEX_BIN", "codex-test")
+    @patch("server.codex_native_read_only_available", Mock(return_value=True))
+    def test_codex_bridge_advertises_and_uses_native_read_only_turns(self) -> None:
+        bridge = server.CodexBridge({"read_only": False, "transport": "auto"})
+        self.assertTrue(bridge.capabilities()["read_only_execution"])
+        with patch("server.send_codex_read_only_message", return_value={
+            "accepted": True,
+            "turn_id": "native-turn-1",
+            "delivery": "app-server",
+        }) as native_send, patch("server.send_queued_message") as queue_send:
+            result = bridge.send_read_only(
+                bridge_request(
+                    "codex", "thread-1", "只读任务", model_id="model-one",
+                )
+            )
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["turn_id"], "native-turn-1")
+        self.assertEqual(result["mode"], "app-server")
+        native_send.assert_called_once()
+        self.assertEqual(native_send.call_args.kwargs["model_id"], "model-one")
+        queue_send.assert_not_called()
+
+    def test_codex_legacy_transport_cannot_advertise_read_only_execution(self) -> None:
+        bridge = server.CodexBridge({"read_only": False, "transport": "legacy"})
+        self.assertFalse(bridge.capabilities()["read_only_execution"])
+        self.assertFalse(bridge.capabilities()["worker_execution"])
+        with self.assertRaisesRegex(server.BridgeUnavailableError, "legacy"):
+            bridge.send_read_only(bridge_request("codex", "thread-1", "只读任务"))
+        with self.assertRaisesRegex(server.BridgeUnavailableError, "native Worker"):
+            bridge.send_worker(bridge_request("codex", "thread-1", "Worker 任务"))
+
+    @patch("server.CODEX_BIN", "codex-test")
+    def test_codex_native_read_only_capability_requires_websocket_transport(self) -> None:
+        bridge = server.CodexBridge({"read_only": False, "transport": "auto"})
+        with patch("server.codex_native_read_only_available", return_value=False):
+            self.assertFalse(bridge.capabilities()["read_only_execution"])
+
+    @patch("server.CODEX_BIN", "codex-test")
+    def test_codex_read_only_sender_uses_native_turn_start(self) -> None:
+        class FakeClient:
+            instance = None
+
+            def __init__(self, *args, **kwargs):
+                self.init_kwargs = kwargs
+                FakeClient.instance = self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def start_turn(
+                self,
+                thread_id,
+                message,
+                *,
+                model_id,
+                read_only,
+                worker_approval,
+                client_user_message_id,
+                turn_trigger,
+            ):
+                self.turn = {
+                    "thread_id": thread_id,
+                    "message": message,
+                    "model_id": model_id,
+                    "read_only": read_only,
+                    "worker_approval": worker_approval,
+                    "client_user_message_id": client_user_message_id,
+                    "turn_trigger": turn_trigger,
+                }
+                return {
+                    "turn": {
+                        "id": "native-turn-one",
+                        "items": [{"type": "userMessage", "clientId": None}],
+                    }
+                }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir) / ".codex"
+            with patch("server.query_thread", return_value={"session_id": "thread-1"}), patch(
+                "server.ensure_codex_app_server_daemon",
+            ) as ensure, patch("server.CodexAppServerClient", FakeClient):
+                result = server.send_codex_read_only_message(
+                    "thread-1",
+                    "只读任务",
+                    model_id="model-one",
+                    db_path=home / "state_5.sqlite",
+                    codex_home=home,
+                )
+        ensure.assert_called_once()
+        client = FakeClient.instance
+        self.assertEqual(client.turn, {
+            "thread_id": "thread-1",
+            "message": "只读任务",
+            "model_id": "model-one",
+            "read_only": True,
+            "worker_approval": False,
+            "client_user_message_id": client.turn["client_user_message_id"],
+            "turn_trigger": "queue",
+        })
+        self.assertTrue(client.turn["client_user_message_id"].startswith("prompt-sidecar-"))
+        self.assertEqual(client.init_kwargs["daemon_socket"], server.codex_app_server_socket(home))
+        self.assertEqual(result["turn_id"], "native-turn-one")
+        self.assertEqual(
+            result["client_user_message_id"], client.turn["client_user_message_id"],
+        )
+
+    @patch("server.CODEX_BIN", "codex-test")
+    def test_codex_worker_bridge_resumes_and_starts_auto_review_turn(self) -> None:
+        bridge = server.CodexBridge({"read_only": False, "transport": "auto"})
+        with patch("server.codex_native_read_only_available", return_value=True), patch(
+            "server.query_thread", return_value={"session_id": "worker-one"},
+        ), patch("server.ensure_codex_app_server_daemon"), patch.object(
+            server.CodexAppServerClient, "__enter__", autospec=True,
+            side_effect=lambda client: client,
+        ), patch.object(
+            server.CodexAppServerClient, "__exit__", return_value=False,
+        ), patch.object(server.CodexAppServerClient, "request", side_effect=[
+            {"thread": {"id": "worker-one"}}, {"turn": {"id": "native-turn"}},
+        ]) as request, patch("server.send_queued_message") as normal_send:
+            result = bridge.send_worker(bridge_request("codex", "worker-one", "刷新远端引用"))
+
+        self.assertEqual(result["turn_id"], "native-turn")
+        resume, start = request.call_args_list
+        self.assertEqual(resume, call("thread/resume", {
+            "threadId": "worker-one", "excludeTurns": True,
+            "approvalPolicy": "on-request", "approvalsReviewer": "auto_review",
+        }))
+        self.assertEqual(start.args[0], "turn/start")
+        self.assertEqual(start.args[1]["sandboxPolicy"], {
+            "type": "workspaceWrite", "networkAccess": True,
+        })
+        self.assertEqual(start.args[1]["approvalPolicy"], "on-request")
+        self.assertEqual(start.args[1]["approvalsReviewer"], "auto_review")
+        self.assertEqual(start.args[1]["threadId"], "worker-one")
+        normal_send.assert_not_called()
+
     def test_claude_bridge_returns_dynamic_effective_model(self) -> None:
         bridge = server.ClaudeBridge({"read_only": False})
         with patch(
@@ -2911,6 +3058,55 @@ class SidecarConfigEndpointTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "未能持久化"):
                         server.create_codex_session(cwd=project_dir)
 
+    def test_create_codex_session_uses_daemon_and_read_only_thread(self) -> None:
+        class FakeClient:
+            instance = None
+
+            def __init__(self, *args, **kwargs):
+                self.init_kwargs = kwargs
+                FakeClient.instance = self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def start_thread(self, cwd, model_id, **kwargs):
+                self.start_kwargs = kwargs
+                return {
+                    "thread": {"id": "thread-ro", "sessionId": "thread-ro", "cwd": cwd},
+                    "model": model_id or "default-model",
+                }
+
+            def set_thread_name(self, thread_id, name):
+                return None
+
+        with tempfile.TemporaryDirectory() as project_dir:
+            rollout = Path(project_dir) / "rollout-thread-ro.jsonl"
+            rollout.write_text("{}\n", encoding="utf-8")
+            with patch("server.ensure_codex_app_server_daemon") as ensure, patch(
+                "server.CodexAppServerClient", FakeClient,
+            ), patch("server.query_thread", return_value={
+                "session_id": "thread-ro",
+                "title": "read-only worker",
+                "rollout_path": str(rollout),
+            }):
+                result = server.create_codex_session(
+                    cwd=project_dir,
+                    codex_home=Path(project_dir) / ".codex",
+                    read_only=True,
+                )
+
+        ensure.assert_called_once()
+        client = FakeClient.instance
+        self.assertEqual(client.start_kwargs, {"read_only": True})
+        self.assertEqual(
+            client.init_kwargs["daemon_socket"],
+            Path(project_dir) / ".codex" / "app-server-control" / "app-server-control.sock",
+        )
+        self.assertEqual(result["session_id"], "thread-ro")
+
     def test_codex_app_server_model_list_paginates_and_thread_start_is_explicit(self) -> None:
         client = server.CodexAppServerClient(binary="codex-test")
         responses = [
@@ -2940,6 +3136,75 @@ class SidecarConfigEndpointTests(unittest.TestCase):
             "threadId": "thread-one",
             "name": "Sidecar Worker",
         })
+
+    def test_codex_app_server_uses_daemon_websocket_without_stdout_process(self) -> None:
+        class FakeWebSocket:
+            def __init__(self):
+                self.sent = []
+                self.messages = [
+                    json.dumps({"id": 0, "result": {"userAgent": "codex-test"}}),
+                    json.dumps({"method": "configWarning", "params": {}}),
+                    json.dumps({"id": 1, "result": {"ok": True}}),
+                ]
+
+            def send(self, payload):
+                self.sent.append(json.loads(payload))
+
+            def recv(self, timeout=None):
+                return self.messages.pop(0)
+
+            def close(self):
+                return None
+
+        websocket = FakeWebSocket()
+        client = server.CodexAppServerClient(
+            binary="codex-test",
+            daemon_socket=Path("/tmp/codex-control.sock"),
+        )
+        connect = Mock(return_value=websocket)
+        with patch.dict(sys.modules, {
+            "websockets.sync.client": SimpleNamespace(unix_connect=connect),
+        }):
+            with client:
+                result = client.request("thread/list", {"limit": 1})
+
+        self.assertEqual(result, {"ok": True})
+        self.assertIsNone(client.process)
+        self.assertEqual(connect.call_args.args[0], "/tmp/codex-control.sock")
+        self.assertEqual([message["method"] for message in websocket.sent], [
+            "initialize", "initialized", "thread/list",
+        ])
+
+    def test_codex_app_server_read_only_thread_and_turn_params(self) -> None:
+        client = server.CodexAppServerClient(binary="codex-test")
+        with patch.object(client, "request", side_effect=[{}, {}]) as request:
+            client.start_thread("/tmp/project", "model-default", read_only=True)
+            client.start_turn(
+                "thread-one",
+                "只读分析",
+                model_id="model-default",
+                read_only=True,
+                client_user_message_id="client-one",
+                turn_trigger="queue",
+            )
+        self.assertEqual(request.call_args_list, [
+            call("thread/start", {
+                "cwd": "/tmp/project",
+                "allowProviderModelFallback": False,
+                "model": "model-default",
+                "sandbox": "read-only",
+                "approvalPolicy": "never",
+            }),
+            call("turn/start", {
+                "threadId": "thread-one",
+                "input": [{"type": "text", "text": "只读分析"}],
+                "model": "model-default",
+                "clientUserMessageId": "client-one",
+                "turnTrigger": "queue",
+                "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
+                "approvalPolicy": "never",
+            }),
+        ])
 
 
 if __name__ == "__main__":

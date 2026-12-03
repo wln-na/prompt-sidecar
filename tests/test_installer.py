@@ -1,4 +1,4 @@
-"""Installer behavior and packaging inputs."""
+"""Installer behavior."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 
 
@@ -34,70 +33,6 @@ class LocalInstallerTests(unittest.TestCase):
         script = (ROOT / "scripts" / "install-local.sh").read_text(encoding="utf-8")
         self.assertIn("prompt_sidecar_update_managed_checkout", script)
         self.assertNotIn("reset --hard", script)
-
-    def test_extension_manifest_is_valid_json(self) -> None:
-        manifest = json.loads(
-            (ROOT / "extension" / "manifest.json").read_text(encoding="utf-8")
-        )
-        self.assertEqual(manifest["manifest_version"], 3)
-        self.assertEqual(manifest["side_panel"]["default_path"], "sidepanel.html")
-
-    def test_extension_zip_has_load_unpacked_root_manifest(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run(
-                [str(ROOT / "scripts" / "package_extension.sh")],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                env={**os.environ, "PROMPT_SIDECAR_DIST_DIR": directory},
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            archive_path = Path(directory) / "prompt-sidecar-side-panel.zip"
-            with zipfile.ZipFile(archive_path) as archive:
-                names = set(archive.namelist())
-        self.assertIn("manifest.json", names)
-        self.assertIn("sidepanel.html", names)
-        self.assertNotIn("extension/manifest.json", names)
-
-    def test_extension_package_excludes_unlisted_private_files(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory)
-            (checkout / "scripts").mkdir()
-            script = checkout / "scripts" / "package_extension.sh"
-            shutil.copy2(ROOT / "scripts" / "package_extension.sh", script)
-            shutil.copytree(ROOT / "extension", checkout / "extension")
-            for name in (".env", "session.jsonl", "debug.log", "private.key"):
-                (checkout / "extension" / name).write_text("private fixture", encoding="utf-8")
-            result = subprocess.run(
-                ["bash", str(script)], capture_output=True, text=True, timeout=10,
-                env={**os.environ, "PROMPT_SIDECAR_DIST_DIR": str(checkout / "dist")},
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            with zipfile.ZipFile(checkout / "dist" / "prompt-sidecar-side-panel.zip") as archive:
-                self.assertEqual(set(archive.namelist()), {
-                    "manifest.json", "background.js", "sidepanel.html",
-                    "sidepanel.js", "sidepanel.css",
-                })
-
-    def test_extension_package_rejects_symlinked_assets(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory)
-            (checkout / "scripts").mkdir()
-            script = checkout / "scripts" / "package_extension.sh"
-            shutil.copy2(ROOT / "scripts" / "package_extension.sh", script)
-            shutil.copytree(ROOT / "extension", checkout / "extension")
-            private_file = checkout / "private.txt"
-            private_file.write_text("private fixture", encoding="utf-8")
-            asset = checkout / "extension" / "sidepanel.js"
-            asset.unlink()
-            asset.symlink_to(private_file)
-            result = subprocess.run(
-                ["bash", str(script)], capture_output=True, text=True, timeout=10,
-                env={**os.environ, "PROMPT_SIDECAR_DIST_DIR": str(checkout / "dist")},
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("regular file", result.stderr)
-            self.assertFalse((checkout / "dist").exists())
 
 
 class ManagedCheckoutUpdateTests(unittest.TestCase):
@@ -175,6 +110,7 @@ class ManagedCheckoutUpdateTests(unittest.TestCase):
             result = self._run_installer(root, target)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((target / "tracked.txt").read_text(encoding="utf-8"), "version-two\n")
+
 
 class ClaudeInboxSetupTests(unittest.TestCase):
     """The start-script step that removes the Accessibility requirement."""

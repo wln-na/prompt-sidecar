@@ -1,4 +1,4 @@
-"""L1 execution inside a Sidecar-owned Git worktree."""
+"""L1 execution and verification in the selected project directory."""
 
 from __future__ import annotations
 
@@ -13,6 +13,12 @@ from orchestrator_context import build_task_envelope
 from orchestrator_policy import PolicyEngine
 from orchestrator_result import evaluate_worker_result
 from orchestrator_turns import resolve_worker_turn
+from verification_profile import (
+    default_verification_commands,
+    derive_verification_profile,
+    filter_verification_commands,
+    validate_verification_authorization,
+)
 from worktree_manager import WorktreeError, WorktreeManager
 
 
@@ -27,12 +33,12 @@ def _truncate(value: str, limit: int = 4000) -> str:
 
 
 class L1Dispatcher:
-    """Create a worktree/session, send one task, then verify in that worktree."""
+    """Dispatch a write item and verify its result in its execution directory."""
 
     def __init__(
         self,
         bridge: SessionBridge,
-        worktrees: WorktreeManager,
+        worktrees: WorktreeManager | None,
         *,
         policy: PolicyEngine | None = None,
         base_ref: str = "HEAD",
@@ -41,6 +47,7 @@ class L1Dispatcher:
             Callable[[list[str], str], subprocess.CompletedProcess[str]] | None
         ) = None,
         verification_timeout: int = 300,
+        checkout: str = "",
     ) -> None:
         self.bridge = bridge
         self.worktrees = worktrees
@@ -49,6 +56,7 @@ class L1Dispatcher:
         self.worker_model_id = worker_model_id
         self.verification_runner = verification_runner or self._run_verification
         self.verification_timeout = verification_timeout
+        self.checkout = checkout
 
     def __call__(self, run: dict, task: dict, item: dict) -> dict:
         decision = self.policy.decide(run, task, item).as_dict()
@@ -82,8 +90,16 @@ class L1Dispatcher:
         ]
         return candidates[-1] if candidates else None
 
+    def check_preparation(self, run: dict, item: dict) -> None:
+        if self.bridge.capabilities().get("worker_execution") is not True:
+            raise RuntimeError("当前桥接不支持 Worker 执行权限")
+        if self._run_policy(run).get("verification_mode") != "worker":
+            self._verification_selection(run, item)
+
     def prepare(self, run: dict, task: dict, item: dict) -> dict:
-        self._verification_commands(run, item)
+        self.check_preparation(run, item)
+        if self.worktrees is None:
+            raise RuntimeError("L1 isolated execution requires a worktree manager")
         policy = self._run_policy(run)
         store = self._store()
         worker = store.find_worker_session(run["run_id"], item["id"]) if store else None
@@ -118,8 +134,8 @@ class L1Dispatcher:
             )
             session_id = str(created.get("session_id") or "").strip()
             model_id = str(created.get("model_id") or model_id).strip()
-            if not session_id:
-                raise RuntimeError("Bridge returned no L1 Worker session ID")
+        if not session_id or session_id == run.get("session_id"):
+            raise RuntimeError("Bridge returned no dedicated L1 Worker session")
         return {
             "source": self.bridge.source,
             "adapter": getattr(self.bridge, "adapter", ""),
@@ -129,7 +145,9 @@ class L1Dispatcher:
             "cwd": leased["path"],
         }
 
-    def _worktree(self, run: dict, item: dict, worker: dict) -> dict:
+    def _worktree(self, run: dict, item: dict, worker: dict) -> dict | None:
+        if self.checkout and not worker.get("worktree_id"):
+            return None
         store = self._store()
         if store is None:
             raise RuntimeError("L1 requires a persistent worktree registry")
@@ -162,12 +180,17 @@ class L1Dispatcher:
             "model_id": send_model_id,
             "resume": True,
         }
-        result = self.bridge.send(request)
+        if worker["session_id"] == run.get("session_id"):
+            raise RuntimeError("Worker execution requires a dedicated session")
+        result = self.bridge.send_worker(request)
         if result.get("accepted"):
             return {
                 "status": "sent",
                 "request_text": message,
-                "sent_turn_id": str(result.get("run_id") or result.get("queue_id") or ""),
+                "turn_id": str(result.get("turn_id") or ""),
+                "sent_turn_id": str(
+                    result.get("turn_id") or result.get("run_id") or result.get("queue_id") or ""
+                ),
                 "resume_warning": str(result.get("resume_warning") or ""),
                 "client_user_message_id": str(
                     result.get("client_user_message_id") or ""
@@ -193,9 +216,24 @@ class L1Dispatcher:
             timeout=self.verification_timeout,
         )
 
-    def _verification_commands(self, run: dict, item: dict) -> list[list[str]]:
+    def _verification_selection(
+        self, run: dict, item: dict,
+    ) -> tuple[list[list[str]], list[dict], str]:
         policy = self._run_policy(run)
-        commands = item.get("verification_commands") or policy.get("verification_commands") or []
+        policy_commands = (
+            policy.get("verification_commands")
+            or policy.get("verification_allowlist")
+            or []
+        )
+        # Existing runs created before verification_commands was persisted still carry
+        # the exact user-approved commands in verification_allowlist.
+        commands = item.get("verification_commands")
+        if not commands and policy.get("verification_by_stage"):
+            commands = default_verification_commands(item.get("write_paths") or [])
+        commands = commands or policy_commands
+        if (item.get("verification_commands_defaulted") and policy_commands
+                and not policy.get("verification_by_stage")):
+            commands = policy_commands
         if not isinstance(commands, list) or not commands:
             raise ValueError("No verification commands configured")
         # Only the explicit run policy can authorize commands, never a model-proposed item.
@@ -207,25 +245,50 @@ class L1Dispatcher:
                 not isinstance(part, str) or not part or "\x00" in part for part in command
             ):
                 raise ValueError("Invalid verification command")
-            if command not in allowlist:
+            if not policy.get("verification_by_stage") and command not in allowlist:
                 raise ValueError("Verification command is not allowlisted")
+        authorized, authorization_error = validate_verification_authorization(policy)
+        if not authorized:
+            raise ValueError(authorization_error)
+        profile_paths = item.get("write_paths") or []
+        if not policy.get("verification_by_stage"):
+            profile_paths = policy.get("allowed_write_paths") or profile_paths
+        profile = derive_verification_profile(profile_paths)
+        selected, skipped = filter_verification_commands(commands, profile)
+        if not selected:
+            raise ValueError("No applicable verification commands configured")
+        if any(command not in allowlist for command in selected):
+            raise ValueError("Verification command is not allowlisted")
+        return selected, skipped, profile
+
+    def _verification_commands(self, run: dict, item: dict) -> list[list[str]]:
+        commands, _, _ = self._verification_selection(run, item)
         return commands
 
-    def _verify(self, run: dict, task: dict, item: dict, worktree: dict) -> tuple[bool, dict]:
+    def _verify(self, run: dict, task: dict, item: dict, worktree: dict | None) -> tuple[bool, dict]:
         try:
-            commands = self._verification_commands(run, item)
+            commands, skipped, profile = self._verification_selection(run, item)
         except ValueError as exc:
-            return False, {"reason": str(exc), "results": []}
+            return False, {
+                "reason": str(exc), "results": [], "skipped_commands": [],
+            }
         results: list[dict] = []
         # Validate the complete batch before any command can have side effects.
         for command in commands:
             try:
-                completed = self.verification_runner(command, worktree["path"])
+                completed = self.verification_runner(
+                    command, worktree["path"] if worktree else self.checkout,
+                )
             except Exception as exc:
                 results.append({
                     "argv": command, "returncode": None, "stdout": "", "stderr": str(exc),
                 })
-                return False, {"reason": "Verification command failed to run", "results": results}
+                return False, {
+                    "reason": "Verification command failed to run",
+                    "results": results,
+                    "verification_profile": profile,
+                    "skipped_commands": skipped,
+                }
             results.append({
                 "argv": command,
                 "returncode": completed.returncode,
@@ -233,8 +296,18 @@ class L1Dispatcher:
                 "stderr": _truncate(completed.stderr or ""),
             })
             if completed.returncode != 0:
-                return False, {"reason": "Verification command failed", "results": results}
-        return True, {"reason": "Verification passed", "results": results}
+                return False, {
+                    "reason": "Verification command failed",
+                    "results": results,
+                    "verification_profile": profile,
+                    "skipped_commands": skipped,
+                }
+        return True, {
+            "reason": "Verification passed",
+            "results": results,
+            "verification_profile": profile,
+            "skipped_commands": skipped,
+        }
 
     def _mark_dirty_if_needed(self, worktree: dict) -> None:
         status = self.worktrees.runner(["status", "--porcelain"], Path(worktree["path"]))
@@ -280,8 +353,14 @@ class L1Dispatcher:
                 "reason": "Worker result includes a forbidden merge or publish action",
             }
         worktree = self._worktree(run, item, worker)
-        self._mark_dirty_if_needed(worktree)
-        passed, verification = self._verify(run, task, item, worktree)
+        if worktree:
+            self._mark_dirty_if_needed(worktree)
+        if self._run_policy(run).get("verification_mode") == "worker":
+            passed, verification = True, {
+                "mode": "worker", "reason": "Worker 已提交逐项验收证据",
+            }
+        else:
+            passed, verification = self._verify(run, task, item, worktree)
         evidence = json.dumps({
             "final_result": _truncate(final_result, 16_000),
             "verification": verification,

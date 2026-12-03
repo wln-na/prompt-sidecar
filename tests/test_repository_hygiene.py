@@ -22,14 +22,14 @@ class RepositoryHygieneTests(unittest.TestCase):
             "memory/notes/local.md",
             "config/continuation.sqlite3-wal",
             "config/sidecar.config.json",
-            "dist/extension.zip",
+            "dist/package.zip",
             "workbuddy-extension/prompt-sidecar-workbuddy/release/notes.json",
             "private.key",
         ]
         public = [
             "AGENTS.md", "README.md", "backend/orchestrator_l0.py",
-            "config/sidecar.config.example.json", "extension/manifest.json",
-            "scripts/package_extension.sh", "tests/test_repository_hygiene.py",
+            "config/sidecar.config.example.json", "frontend/index.html",
+            ".github/workflows/check.yml", "tests/test_repository_hygiene.py",
             "dsh-plugin/prompt-sidecar-bridge/docs/DETAIL.md",
         ]
         result = subprocess.run(
@@ -39,6 +39,24 @@ class RepositoryHygieneTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(set(result.stdout.splitlines()), set(private))
+
+    def test_public_panel_and_sidepanel_artifacts_are_absent(self) -> None:
+        removed = [
+            ".github/workflows/deploy-pages.yml",
+            ".github/workflows/package-extension.yml",
+            "extension",
+            "scripts/package_extension.sh",
+            "tests/test_side_panel_extension.js",
+        ]
+        for name in removed:
+            with self.subTest(name=name):
+                self.assertFalse((ROOT / name).exists(), name)
+        combined = "\n".join([
+            (ROOT / "README.md").read_text(encoding="utf-8"),
+            (ROOT / "AGENTS.md").read_text(encoding="utf-8"),
+        ])
+        self.assertNotIn("https://app.promptsidecar.com", combined)
+        self.assertNotIn("https://wln-na.github.io/prompt-sidecar/", combined)
 
     def test_ci_runs_the_full_repository_check(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "check.yml").read_text(encoding="utf-8")
@@ -64,7 +82,10 @@ class RepositoryHygieneTests(unittest.TestCase):
         for name in result.stdout.decode("utf-8").split("\0"):
             if not name:
                 continue
-            data = (ROOT / name).read_bytes()
+            path = ROOT / name
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
             if b"\0" in data:
                 continue
             text = data.decode("utf-8", errors="replace")

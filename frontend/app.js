@@ -6,6 +6,8 @@ const state = {
     outputStructure: "结论,变更,验证,限制,下一步",
     outputStructureSelectedManually: false,
     result: "",
+    draftAnalysis: null,
+    draftAnalysisDraft: "",
     context: "",
     sessionId: "",
     source: "",
@@ -75,7 +77,8 @@ const state = {
 const SessionModelApi = globalThis.PromptSidecarSessionModel;
 const SettingsModelApi = globalThis.PromptSidecarSettingsModel;
 const PlanModelApi = globalThis.PromptSidecarPlanModel;
-if (!SessionModelApi || !SettingsModelApi || !PlanModelApi) {
+const PlanGraphApi = globalThis.PromptSidecarPlanGraph;
+if (!SessionModelApi || !SettingsModelApi || !PlanModelApi || !PlanGraphApi) {
     throw new Error("Prompt Sidecar frontend modules failed to load");
 }
 const sessionModel = new SessionModelApi.SessionModel(state.sessions);
@@ -86,6 +89,9 @@ const draftEl = $("#draft");
 const draftUndoButton = $("#draft-undo");
 const draftRedoButton = $("#draft-redo");
 const resultEl = $("#result");
+const draftAnalysisEl = $("#draft-analysis");
+const draftAnalysisSummary = $("#draft-analysis-summary");
+const draftAnalysisBody = $("#draft-analysis-body");
 const contextPreview = $("#context-preview");
 const contextPreviewDetails = $("#context-overview-details");
 const contextOverviewSummaryEl = $("#context-overview-summary");
@@ -173,12 +179,18 @@ const nextStep = {
     plan: $("#next-step-plan"),
     planStatus: $("#next-step-plan-status"),
     planContent: $("#next-step-plan-content"),
+    planTask: $("#next-step-plan-task"),
+    planGraph: $("#next-step-plan-graph"),
+    planGraphScroll: $("#next-step-plan-graph-scroll"),
+    planItems: $("#next-step-plan-items"),
     planRefresh: $("#next-step-plan-refresh"),
     planForm: $("#next-step-plan-form"),
     planFormLabel: $("#next-step-plan-form-label"),
     planNote: $("#next-step-plan-note"),
     planCommitRow: $("#next-step-plan-commit-row"),
     planCommit: $("#next-step-plan-commit"),
+    planRiskRow: $("#next-step-plan-risk-row"),
+    planRisk: $("#next-step-plan-risk"),
     planFormError: $("#next-step-plan-form-error"),
     planSubmit: $("#next-step-plan-submit"),
     planDismiss: $("#next-step-plan-dismiss"),
@@ -187,13 +199,16 @@ const nextStep = {
     orchestratorMessage: $("#orchestrator-message"),
     orchestratorSummary: $("#orchestrator-summary"),
     orchestratorAutoAcceptL1: $("#orchestrator-auto-accept-l1"),
-    orchestratorCommandReview: $("#orchestrator-command-review"),
-    orchestratorCommands: $("#orchestrator-commands"),
-    orchestratorAuthorizeCommands: $("#orchestrator-authorize-commands"),
+    orchestratorStagePlanning: $("#orchestrator-stage-planning"),
+    orchestratorIsolatedWorktrees: $("#orchestrator-isolated-worktrees"),
     orchestratorStart: $("#orchestrator-start"),
     orchestratorPause: $("#orchestrator-pause"),
     orchestratorResume: $("#orchestrator-resume"),
     orchestratorRecover: $("#orchestrator-recover"),
+    orchestratorStageApprove: $("#orchestrator-stage-approve"),
+    orchestratorStageReject: $("#orchestrator-stage-reject"),
+    orchestratorStageRetry: $("#orchestrator-stage-retry"),
+    orchestratorCancel: $("#orchestrator-cancel"),
     orchestratorRefresh: $("#orchestrator-refresh"),
     columnEmpty: $("#next-step-column-empty"),
     railCount: $("#plan-rail-count"),
@@ -223,19 +238,21 @@ let nextStepPlanAttempted = false;
 let nextStepPlanBusy = null;
 let nextStepPlanAction = null;
 let nextStepArchiveOpen = false;
+let nextStepGraphMarkup = "";
 let orchestratorRun = null;
 let orchestratorBinding = 0;
 let orchestratorTimer = null;
 let orchestratorBusy = false;
 let orchestratorMessage = "";
-let orchestratorCommandApproval = "";
-let orchestratorReviewedCommands = "";
+let orchestratorRetryItemId = "";
 let skillRecommendationEntries = [];
 const toast = $("#toast");
 let toastTimer = null;
 let contextLoadGeneration = 0;
 let contextOverviewGeneration = 0;
 let bindingGeneration = 0;
+let polishRequestGeneration = 0;
+let draftAnalysisGeneration = 0;
 let bridgeStatusGeneration = 0;
 let projectSuggestionGeneration = 0;
 let projectSkillGeneration = 0;
@@ -1034,6 +1051,204 @@ function updateSourceUi() {
     renderNewSessionControls();
 }
 
+const DRAFT_ANALYSIS_FIELD_LABELS = {
+    task_goal: "任务目标",
+    context: "上下文",
+    constraints: "约束条件",
+    expected_output: "期望产出",
+    acceptance_criteria: "验收标准",
+};
+const DRAFT_ANALYSIS_INPUT_TYPE_LABELS = {
+    general: "通用需求",
+    feature_request: "功能需求",
+    bug_report: "问题报告",
+    code_review: "代码审查",
+    refactor: "重构",
+    documentation: "文档",
+    question: "问答",
+    handoff: "任务交接",
+    system_prompt: "系统提示词",
+    other: "其他",
+    unknown: "未知",
+};
+const DRAFT_ANALYSIS_SOURCE_LABELS = {
+    draft: "草稿",
+    context: "上下文",
+    inferred: "推断",
+};
+const DRAFT_ANALYSIS_STATUS_LABELS = {
+    explicit: "显式",
+    inferred: "推断",
+    missing: "缺失",
+};
+
+function draftAnalysisSource(value) {
+    return Object.hasOwn(DRAFT_ANALYSIS_SOURCE_LABELS, value) ? value : "inferred";
+}
+
+function draftAnalysisStatus(value) {
+    return Object.hasOwn(DRAFT_ANALYSIS_STATUS_LABELS, value) ? value : "missing";
+}
+
+function draftAnalysisItems(field) {
+    return field && Array.isArray(field.items)
+        ? field.items.filter((item) => item && typeof item.text === "string" && item.text.trim())
+        : [];
+}
+
+function renderDraftAnalysisListGroup(key, title, values, note = "") {
+    if (!Array.isArray(values) || !values.length) return "";
+    const items = values
+        .filter((value) => typeof value === "string" && value.trim())
+        .map((value) => `<li>${escapeHtml(value)}</li>`)
+        .join("");
+    if (!items) return "";
+    return `
+        <section class="draft-analysis-group" data-analysis-group="${escapeHtml(key)}">
+            <h3>${escapeHtml(title)}</h3>
+            ${note ? `<p>${escapeHtml(note)}</p>` : ""}
+            <ul>${items}</ul>
+        </section>`;
+}
+
+function renderDraftAnalysisField(key, field) {
+    const status = draftAnalysisStatus(field?.status);
+    const items = draftAnalysisItems(field);
+    const itemMarkup = items.map((item) => {
+        const source = draftAnalysisSource(item.source);
+        const text = item.text.trim();
+        return `
+            <li class="draft-analysis-item${source === "inferred" ? " inferred" : ""}">
+                <span class="draft-analysis-item-text">${escapeHtml(text)}</span>
+                <span class="draft-analysis-source source-${source}">
+                    来源 · ${escapeHtml(DRAFT_ANALYSIS_SOURCE_LABELS[source])}
+                </span>
+            </li>`;
+    }).join("");
+    const missingCopy = "草稿和上下文中都没有明确给出此项。";
+    const body = itemMarkup
+        ? `<ul class="draft-analysis-items">${itemMarkup}</ul>`
+        : `<p class="draft-analysis-missing-copy">${missingCopy}</p>`;
+    return `
+        <section class="draft-analysis-field status-${status}" data-field="${escapeHtml(key)}">
+            <div class="draft-analysis-field-head">
+                <h3>${escapeHtml(DRAFT_ANALYSIS_FIELD_LABELS[key])}</h3>
+                <span class="draft-analysis-status ${status}">
+                    ${escapeHtml(DRAFT_ANALYSIS_STATUS_LABELS[status])}
+                </span>
+            </div>
+            ${body}
+        </section>`;
+}
+
+function renderDraftAnalysisReady(analysis) {
+    const rawInputType = String(analysis.input_type || "unknown");
+    const inputType = Object.hasOwn(DRAFT_ANALYSIS_INPUT_TYPE_LABELS, rawInputType)
+        ? DRAFT_ANALYSIS_INPUT_TYPE_LABELS[rawInputType]
+        : DRAFT_ANALYSIS_INPUT_TYPE_LABELS.unknown;
+    const fields = Object.entries(DRAFT_ANALYSIS_FIELD_LABELS)
+        .map(([key]) => renderDraftAnalysisField(key, analysis[key]))
+        .join("");
+    const missing = Array.isArray(analysis.missing_fields)
+        ? [...new Set(analysis.missing_fields)]
+            .filter((key) => Object.hasOwn(DRAFT_ANALYSIS_FIELD_LABELS, key))
+            .map((key) => DRAFT_ANALYSIS_FIELD_LABELS[key])
+        : [];
+    return `
+        <p class="draft-analysis-note">
+            草稿和上下文条目来自现有材料；标记为“推断”的内容只是模型判断，
+            需要人工确认。
+        </p>
+        <div class="draft-analysis-meta">
+            <span>输入类型</span>
+            <strong>${escapeHtml(inputType)}</strong>
+            <code>${escapeHtml(rawInputType)}</code>
+        </div>
+        <div class="draft-analysis-fields">${fields}</div>
+        ${renderDraftAnalysisListGroup(
+            "missing_fields",
+            "缺失字段",
+            missing,
+            "以下信息未在草稿或上下文中明确给出。",
+        )}
+        ${renderDraftAnalysisListGroup(
+            "open_questions",
+            "待确认问题",
+            analysis.open_questions,
+            "这些问题尚未得到确认，不能当作已定事实。",
+        )}
+        ${renderDraftAnalysisListGroup(
+            "assumptions",
+            "假设",
+            analysis.assumptions,
+            "以下假设由模型推断，不是用户已确认的事实。",
+        )}`;
+}
+
+function renderDraftAnalysisUnavailable(analysis) {
+    const reason = String(analysis?.reason || "模型未返回可校验的草稿分析");
+    return `
+        <div class="draft-analysis-unavailable" data-analysis-status="unavailable">
+            <strong>本次未返回结构化草稿分析</strong>
+            <p>润色结果仍可继续编辑、复制或发送。</p>
+            <p class="muted">${escapeHtml(reason)}</p>
+        </div>`;
+}
+
+function renderDraftAnalysis() {
+    const analysis = state.draftAnalysis;
+    if (!analysis || !["ready", "unavailable"].includes(analysis.status)) {
+        draftAnalysisEl.hidden = true;
+        draftAnalysisEl.classList.add("hidden");
+        draftAnalysisSummary.textContent = "";
+        draftAnalysisBody.innerHTML = "";
+        return;
+    }
+    draftAnalysisEl.hidden = false;
+    draftAnalysisEl.classList.remove("hidden");
+    if (analysis.status === "ready") {
+        const rawInputType = String(analysis.input_type || "unknown");
+        const inputType = DRAFT_ANALYSIS_INPUT_TYPE_LABELS[rawInputType]
+            || DRAFT_ANALYSIS_INPUT_TYPE_LABELS.unknown;
+        draftAnalysisSummary.textContent = `已返回 · ${inputType}`;
+        draftAnalysisBody.innerHTML = renderDraftAnalysisReady(analysis);
+    } else {
+        draftAnalysisSummary.textContent = "未返回结构化分析";
+        draftAnalysisBody.innerHTML = renderDraftAnalysisUnavailable(analysis);
+    }
+}
+
+function resetDraftAnalysis() {
+    draftAnalysisGeneration += 1;
+    state.draftAnalysis = null;
+    state.draftAnalysisDraft = "";
+    draftAnalysisEl.open = false;
+    renderDraftAnalysis();
+}
+
+function beginDraftAnalysis(draft) {
+    resetDraftAnalysis();
+    state.draftAnalysisDraft = draft;
+    return draftAnalysisGeneration;
+}
+
+function applyDraftAnalysis(analysis, generation, expected) {
+    if (generation !== draftAnalysisGeneration
+        || expected.binding !== bindingGeneration
+        || expected.source !== state.source
+        || expected.sessionId !== state.sessionId
+        || expected.draft !== draftEl.value.trim()) {
+        return false;
+    }
+    state.draftAnalysis = analysis && typeof analysis === "object"
+        ? analysis
+        : { status: "unavailable", reason: "模型未返回可展示的草稿分析" };
+    state.draftAnalysisDraft = expected.draft;
+    renderDraftAnalysis();
+    draftAnalysisEl.open = true;
+    return true;
+}
+
 function setBusy(busy) {
     state.busy = busy;
     polishButton.disabled = busy;
@@ -1045,7 +1260,21 @@ function setBusy(busy) {
     statusBadge.textContent = busy ? "润色中" : state.result ? "已生成" : "等待润色";
 }
 
-function setResult(text, { fromNextStep = false, skillMatching } = {}) {
+function invalidatePolishRequest() {
+    polishRequestGeneration += 1;
+}
+
+function setResult(
+    text,
+    {
+        fromNextStep = false,
+        skillMatching,
+        preserveDraftAnalysis = false,
+        preservePolishRequest = false,
+    } = {},
+) {
+    if (!preservePolishRequest) invalidatePolishRequest();
+    if (!preserveDraftAnalysis) resetDraftAnalysis();
     if (!fromNextStep) resetNextStep();
     state.result = text;
     setSendFeedback();
@@ -1066,7 +1295,9 @@ function setResult(text, { fromNextStep = false, skillMatching } = {}) {
 }
 
 function syncResultEdits() {
+    invalidatePolishRequest();
     state.result = resultEl.value;
+    if (!state.result.trim() && state.draftAnalysis) resetDraftAnalysis();
     if (state.projectPreview) renderProjectPreview(state.projectPreview);
     copyButton.disabled = !state.result;
     restoreButton.disabled = !state.result;
@@ -4246,6 +4477,10 @@ async function polish() {
         return;
     }
     const generation = bindingGeneration;
+    const polishGeneration = ++polishRequestGeneration;
+    const requestSource = state.source;
+    const requestSessionId = state.sessionId;
+    const analysisGeneration = beginDraftAnalysis(draft);
     setBusy(true);
     emptyState.classList.add("hidden");
     try {
@@ -4266,10 +4501,22 @@ async function polish() {
                 ...polishModelRequestFields(modelSelection),
             }),
         });
-        if (generation !== bindingGeneration) return;
+        if (generation !== bindingGeneration || polishGeneration !== polishRequestGeneration) {
+            return;
+        }
         if (data.ok === false) throw new Error(data.error || "润色失败");
         confirmPolishModelAfterSuccess(data);
-        setResult(data.polished, { skillMatching: data.skill_matching });
+        setResult(data.polished, {
+            skillMatching: data.skill_matching,
+            preserveDraftAnalysis: true,
+            preservePolishRequest: true,
+        });
+        applyDraftAnalysis(data.draft_analysis, analysisGeneration, {
+            binding: generation,
+            source: requestSource,
+            sessionId: requestSessionId,
+            draft,
+        });
         showGeneratedProject(data, data.polished);
         const autoCopy = $("#auto-copy").checked;
         const copied = autoCopy ? await copyResult({ silent: true }) : false;
@@ -4280,7 +4527,9 @@ async function polish() {
         }
         showToast(message);
     } catch (error) {
-        if (generation !== bindingGeneration) return;
+        if (generation !== bindingGeneration || polishGeneration !== polishRequestGeneration) {
+            return;
+        }
         const reverted = error.code === "polish_model_failed"
             ? revertPolishModelAfterFailure()
             : false;
@@ -4296,8 +4545,14 @@ async function polish() {
     }
 }
 
+const NEXT_STEP_PLANNING_LABELS = {
+    execute_existing: "继续已有事项", replan_same_task: "同一任务补充计划",
+    stage_completion: "阶段完成，等待人工门", goal_complete: "目标完成",
+    new_task: "明确的新任务",
+};
 const NEXT_STEP_LABELS = {
     ready: "草稿已生成，可以编辑后发送或复制。",
+    stage_ready: "当前阶段已完成，请处理下一阶段计划或人工批准。",
     in_progress: "当前会话仍在处理这一轮。",
     insufficient_context: "会话中可用的信息不足，请补充上下文后手动重试。",
     completed: "当前任务已完成。",
@@ -4312,13 +4567,44 @@ const NEXT_STEP_ITEM_LABELS = {
     superseded: "已替代", skipped: "已跳过",
 };
 const NEXT_STEP_STAGE_LABELS = {
-    analysis: "分析", design: "设计", implementation: "实施", verification: "验证",
+    analysis: "分析", design: "设计",
+    pre_implementation_verification: "实施前验证",
+    implementation: "实施", verification: "实施后验证",
+};
+const NEXT_STEP_STAGE_ORDER = {
+    analysis: 0, design: 1, pre_implementation_verification: 2,
+    implementation: 3, verification: 4,
 };
 const NEXT_STEP_OWNER_LABELS = { agent: "Agent", user: "用户" };
 const NEXT_STEP_ACTION_LABELS = {
     activate: "切换任务", defer: "延期", resume: "恢复", cancel: "取消事项",
-    supersede: "标记替代", complete: "确认验收",
+    supersede: "标记替代", complete: "确认验收", approve: "批准执行",
 };
+const NEXT_STEP_HIGH_RISK_ACTIONS = new Set([
+    "delete", "deploy", "force_push", "merge", "publish", "push", "release",
+    "reset", "rewrite",
+]);
+const ORCHESTRATOR_WAIT_LABELS = {
+    stage_not_approved: "当前阶段尚未批准",
+    awaiting_acceptance: "有事项等待验收",
+    missing_evidence: "缺少验收证据",
+    no_items: "当前阶段没有事项",
+    no_dispatchable_items: "当前没有可派发事项",
+    ambiguous_dispatch: "派发结果无法确认",
+    approval_pending: "有事项等待人工批准",
+    gate_rejected: "阶段计划已被拒绝",
+    verification_approval: "旧运行正在等待验证命令授权",
+    attempt_abandoned: "已放弃一次未知派发",
+};
+
+function nextStepApprovalNeedsRiskConfirmation(item) {
+    const actions = Array.isArray(item?.actions) ? item.actions : [];
+    return actions.some((action) => {
+        const tokens = String(action || "").toLowerCase().replaceAll("-", "_")
+            .match(/[a-z][a-z0-9_]*/g) || [];
+        return tokens.some((token) => NEXT_STEP_HIGH_RISK_ACTIONS.has(token));
+    });
+}
 
 function updateDraftCount() {
     const label = `${draftEl.value.length} 字`;
@@ -4364,16 +4650,22 @@ layoutUi.draftExpand.addEventListener("click", () => setColumnCollapsed("draft",
 layoutUi.planCollapse.addEventListener("click", () => setColumnCollapsed("plan", true));
 layoutUi.planExpand.addEventListener("click", () => setColumnCollapsed("plan", false));
 nextStep.orchestratorStart.addEventListener("click", startOrchestratorRun);
-nextStep.orchestratorAuthorizeCommands.addEventListener("change", (event) => {
-    orchestratorCommandApproval = event.target.checked ? orchestratorReviewedCommands : "";
-    renderOrchestratorPanel();
-});
 nextStep.orchestratorAutoAcceptL1.addEventListener("change", (event) => {
     updateOrchestratorAutoAccept(event.target.checked);
+});
+nextStep.orchestratorStagePlanning.addEventListener("change", (event) => {
+    updateOrchestratorStagePlanning(event.target.checked);
+});
+nextStep.orchestratorIsolatedWorktrees.addEventListener("change", (event) => {
+    storageSet(`${orchestratorStorageKey()}:isolated-worktrees`, event.target.checked ? "1" : "0");
 });
 nextStep.orchestratorPause.addEventListener("click", () => changeOrchestratorState("pause"));
 nextStep.orchestratorResume.addEventListener("click", () => changeOrchestratorState("resume"));
 nextStep.orchestratorRecover.addEventListener("click", recoverOrchestratorRun);
+nextStep.orchestratorStageApprove.addEventListener("click", () => changeStagePlan("approve"));
+nextStep.orchestratorStageReject.addEventListener("click", () => changeStagePlan("reject"));
+nextStep.orchestratorStageRetry.addEventListener("click", () => changeStagePlan("retry"));
+nextStep.orchestratorCancel.addEventListener("click", cancelOrchestratorRun);
 nextStep.orchestratorRefresh.addEventListener("click", () => loadOrchestratorRun());
 initializeColumnLayout();
 
@@ -4408,8 +4700,7 @@ function resetOrchestratorPanel() {
     orchestratorRun = null;
     orchestratorBusy = false;
     orchestratorMessage = "";
-    orchestratorCommandApproval = "";
-    orchestratorReviewedCommands = "";
+    orchestratorRetryItemId = "";
     renderOrchestratorPanel();
 }
 
@@ -4418,15 +4709,13 @@ function orchestratorStatusLabel(status) {
         created: "待启动",
         running: "运行中",
         paused: "已暂停",
+        waiting_stage_plan: "等待阶段计划",
+        waiting_stage_approval: "等待阶段批准",
+        waiting_user: "等待人工处理",
         completed: "已完成",
         failed: "异常",
         cancelled: "已取消",
     }[status] || status || "未启动";
-}
-
-/** @param {object|null} task Current task. @returns {string[][]} Exact proposed argv lists. */
-function orchestratorVerificationCommands(task) {
-    return PlanModelApi.verificationCommands(task);
 }
 
 function renderOrchestratorPanel() {
@@ -4434,33 +4723,71 @@ function renderOrchestratorPanel() {
     nextStep.orchestratorPanel.hidden = !available;
     if (!available) return;
     const run = orchestratorRun?.run || null;
+    const detail = orchestratorRun;
+    const task = detail?.task || null;
     const status = run?.status || "idle";
-    const commands = orchestratorVerificationCommands(activeNextStepTask());
-    const review = JSON.stringify(commands);
-    if (review !== orchestratorReviewedCommands) orchestratorCommandApproval = "";
-    orchestratorReviewedCommands = review;
-    nextStep.orchestratorCommandReview.hidden = Boolean(run) || !commands.length;
-    nextStep.orchestratorCommands.textContent = commands.map((argv) => JSON.stringify(argv)).join("\n");
-    nextStep.orchestratorAuthorizeCommands.checked = orchestratorCommandApproval === review;
-    nextStep.orchestratorAuthorizeCommands.disabled = orchestratorBusy;
+    const terminalRun = Boolean(
+        run && ["completed", "cancelled"].includes(run.status),
+    );
     const autoAccept = run
         ? Boolean(run.policy?.auto_accept_l1)
         : storageGet(orchestratorAutoAcceptStorageKey()) === "1";
-    nextStep.orchestratorStatus.textContent = orchestratorStatusLabel(status);
+    const stagePlanning = run && !terminalRun
+        ? run.policy?.stage_planning?.enabled === true
+        : true;
+    nextStep.orchestratorStatus.textContent = terminalRun
+        ? (run.status === "cancelled" ? "上次运行已取消" : "上次运行已完成")
+        : orchestratorStatusLabel(status);
     nextStep.orchestratorStatus.className = `orchestrator-status ${status}`;
     nextStep.orchestratorMessage.textContent = orchestratorMessage;
     nextStep.orchestratorAutoAcceptL1.checked = autoAccept;
     nextStep.orchestratorAutoAcceptL1.disabled = orchestratorBusy || Boolean(
         run && !["created", "running", "paused"].includes(run.status));
-    nextStep.orchestratorStart.hidden = Boolean(run && run.status !== "created");
-    nextStep.orchestratorStart.textContent = run?.status === "created" ? "启动此运行" : "启动";
+    nextStep.orchestratorIsolatedWorktrees.checked = run && !terminalRun
+        ? run.policy?.worker_mode !== "shared"
+        : storageGet(`${orchestratorStorageKey()}:isolated-worktrees`) === "1";
+    nextStep.orchestratorIsolatedWorktrees.disabled = orchestratorBusy || Boolean(run && !terminalRun);
+    nextStep.orchestratorStagePlanning.checked = stagePlanning;
+    nextStep.orchestratorStagePlanning.disabled = orchestratorBusy || Boolean(
+        run && ![
+            "created", "running", "paused", "waiting_stage_plan",
+            "waiting_stage_approval", "waiting_user",
+        ].includes(run.status));
+    nextStep.orchestratorStart.hidden = Boolean(
+        run && run.status !== "created" && !terminalRun,
+    );
+    nextStep.orchestratorStart.textContent = run?.status === "created"
+        ? "启动此运行"
+        : terminalRun ? "新建运行" : "启动";
     nextStep.orchestratorStart.disabled = orchestratorBusy || !nextStepPlan;
     nextStep.orchestratorPause.hidden = !run || run.status !== "running";
     nextStep.orchestratorPause.disabled = orchestratorBusy;
-    nextStep.orchestratorResume.hidden = !run || run.status !== "paused";
+    const legacyVerificationWait = status === "waiting_user"
+        && run?.wait_code === "verification_approval";
+    nextStep.orchestratorResume.hidden = status !== "paused" && !legacyVerificationWait;
+    nextStep.orchestratorResume.textContent = legacyVerificationWait
+        ? "交给 Worker 验证并继续" : "恢复";
     nextStep.orchestratorResume.disabled = orchestratorBusy;
     nextStep.orchestratorRecover.hidden = !run || run.status !== "failed";
     nextStep.orchestratorRecover.disabled = orchestratorBusy;
+    const gate = task?.stage_gate || {};
+    const gateDraft = gate.draft && Array.isArray(gate.draft.items) ? gate.draft.items : [];
+    const canApproveGate = Boolean(
+        run && gate.status === "awaiting_approval"
+        && ["waiting_stage_approval", "waiting_user"].includes(run.status),
+    );
+    const canRetryGate = Boolean(
+        run && ["failed", "rejected"].includes(gate.status)
+        && ["waiting_user", "waiting_stage_plan"].includes(run.status),
+    );
+    nextStep.orchestratorStageApprove.hidden = !canApproveGate;
+    nextStep.orchestratorStageReject.hidden = !canApproveGate;
+    nextStep.orchestratorStageRetry.hidden = !canRetryGate;
+    nextStep.orchestratorStageApprove.disabled = orchestratorBusy;
+    nextStep.orchestratorStageReject.disabled = orchestratorBusy;
+    nextStep.orchestratorStageRetry.disabled = orchestratorBusy;
+    nextStep.orchestratorCancel.hidden = !run || ["completed", "cancelled"].includes(run.status);
+    nextStep.orchestratorCancel.disabled = orchestratorBusy;
     nextStep.orchestratorRefresh.disabled = orchestratorBusy || !run;
     if (!run) {
         nextStep.orchestratorSummary.innerHTML = `
@@ -4469,39 +4796,87 @@ function renderOrchestratorPanel() {
             }</p>`;
         return;
     }
-    const detail = orchestratorRun;
-    const task = detail.task;
     const items = Array.isArray(task?.items) ? task.items : [];
     const activeItems = items.filter((item) =>
         !NEXT_STEP_TERMINAL_STATUSES.has(item.status));
     const running = detail.attempts.filter((attempt) =>
         ["reserved", "sent", "started", "result_ready"].includes(attempt.status)).length;
     const awaiting = items.filter((item) => item.status === "awaiting_acceptance").length;
-    const approvals = detail.events.filter((event) => event.event_type === "approval_required");
-    const itemRows = items.slice(0, 8).map((item) => `<li class="orchestrator-item">
+    const approvedItemIds = new Set(detail.events
+        .filter((event) => event.event_type === "item_approved")
+        .map((event) => event.item_id));
+    const approvals = detail.events.filter((event) =>
+        event.event_type === "approval_required" && !approvedItemIds.has(event.item_id));
+    const itemRows = activeItems.slice(0, 8).map((item) => `<li class="orchestrator-item">
         <strong>${escapeHtml(item.title || item.id)}</strong>
         <span>${escapeHtml(NEXT_STEP_ITEM_LABELS[item.status] || item.status)}</span>
     </li>`).join("");
+    const expectsWorktree = activeItems.some((item) =>
+        Array.isArray(item.write_paths) && item.write_paths.length);
+    const worktreeText = detail.worktrees.length
+        ? `${detail.worktrees.length} 个`
+        : expectsWorktree ? "等待创建" : "只读执行，无 worktree";
+    const worktreeMarkup = detail.worktrees.length ? `<ul class="orchestrator-items">${
+        detail.worktrees.slice(0, 4).map((worktree) => `<li class="orchestrator-item">
+            <strong>${escapeHtml(worktree.path || worktree.id || "worktree")}</strong>
+            <span>${escapeHtml(worktree.state || "unknown")}</span>
+            ${worktree.branch ? `<small>${escapeHtml(worktree.branch)}</small>` : ""}
+            <small>租约 ${escapeHtml(String(worktree.lease_count ?? 0))} · 更新 ${
+                escapeHtml(formatPlanTimestamp(worktree.updated_at) || "未记录")
+            }</small>
+        </li>`).join("")
+    }</ul>` : "";
+    const gateMarkup = gate.status ? `
+        <div class="orchestrator-stage-gate">
+            <p><strong>阶段闸门</strong>：
+                ${escapeHtml(gate.from_stage || "?")} → ${escapeHtml(gate.to_stage || "?")}
+                · ${escapeHtml(gate.status || "")}
+            </p>
+            ${gate.error ? `<p class="orchestrator-alert">${escapeHtml(gate.error)}</p>` : ""}
+            ${gateDraft.length ? `<ul class="orchestrator-items">${gateDraft.map((item) => `
+                <li class="orchestrator-item"><strong>${escapeHtml(item.title || item.key || "下一阶段事项")}</strong>
+                <span>${escapeHtml(item.reason || item.scope || "")}</span>
+                ${Array.isArray(item.actions) && item.actions.length
+                    ? `<small>动作：${escapeHtml(item.actions.join("、"))}</small>` : ""}
+                ${Array.isArray(item.write_paths) && item.write_paths.length
+                    ? `<small>路径：${escapeHtml(item.write_paths.join("、"))}</small>` : ""}
+                ${Array.isArray(item.completion_criteria) && item.completion_criteria.length
+                    ? `<small>完成条件：${escapeHtml(item.completion_criteria.join("；"))}</small>` : ""}
+                </li>`).join("")}</ul>` : ""}
+            ${canApproveGate ? '<p class="orchestrator-message">请审核下一阶段的事项和完成条件，批准后才会派发。</p>' : ""}
+        </div>` : "";
     nextStep.orchestratorSummary.innerHTML = `
         <div class="orchestrator-meter"><span>活动事项</span><span>${activeItems.length}</span></div>
         <div class="orchestrator-meter"><span>运行中派发</span><span>${running}</span></div>
+        <div class="orchestrator-meter"><span>连续无进展</span><span>${
+            escapeHtml(String(run.stall_count || 0))
+        } 轮</span></div>
         <div class="orchestrator-meter"><span>验收方式</span><span>${
             autoAccept ? "L1 自动" : `L1 人工 · ${awaiting} 待验收`
         }</span></div>
-        <div class="orchestrator-meter"><span>Worktree</span><span>${detail.worktrees.length}</span></div>
+        <div class="orchestrator-meter"><span>Worktree</span><span>${escapeHtml(worktreeText)}</span></div>
         ${run.status === "failed" ? `<p class="orchestrator-alert">运行异常：${
             escapeHtml(run.last_error || "未知错误")
         }。恢复后未确认的派发会转为未知，且不会自动重发。</p>` : ""}
+        ${run.status === "waiting_user" ? `<p class="orchestrator-alert">等待人工处理：${
+            escapeHtml(ORCHESTRATOR_WAIT_LABELS[run.wait_code]
+                || run.last_error || run.wait_code || "需要确认下一步")
+        }</p>` : ""}
         ${approvals.length ? `<p class="orchestrator-alert">有 ${approvals.length} 个事项需要审批；
             首版不会自动执行 L2/L3。</p>` : ""}
-        <ul class="orchestrator-items">${itemRows}</ul>`;
+        ${gateMarkup}
+        ${worktreeMarkup}
+        <ul class="orchestrator-items">${itemRows || '<li class="orchestrator-item">当前没有活动事项</li>'}</ul>`;
 }
 
 function scheduleOrchestratorRefresh(runId, binding) {
     if (orchestratorTimer) window.clearTimeout(orchestratorTimer);
     orchestratorTimer = null;
     const status = orchestratorRun?.run?.status;
-    if (!runId || !["running", "paused"].includes(status)) return;
+    if (!runId || ![
+        "running", "paused", "waiting_stage_plan",
+        "waiting_stage_approval", "waiting_user",
+    ].includes(status)) return;
     orchestratorTimer = setTimeout(() => {
         if (binding === orchestratorBinding) loadOrchestratorRun({ quiet: true });
     }, 2000);
@@ -4518,18 +4893,24 @@ async function loadOrchestratorRun({ quiet = false } = {}) {
     }
     if (!quiet) orchestratorBusy = true;
     renderOrchestratorPanel();
+    let shouldRenderPlan = !quiet;
     try {
         const data = await fetchJson(
             promptApiUrl(`/api/orchestrator/runs/${encodeURIComponent(runId)}`),
             promptRequestOptions(),
         );
         if (binding !== orchestratorBinding || runId !== storageGet(orchestratorStorageKey())) return;
+        const changed = JSON.stringify(data) !== JSON.stringify(orchestratorRun);
         orchestratorRun = data;
-        orchestratorMessage = data.plan_error || "";
+        if (changed) {
+            orchestratorMessage = data.plan_error || "";
+            shouldRenderPlan = true;
+        }
     } catch (error) {
         if (binding !== orchestratorBinding
             || runId !== storageGet(orchestratorStorageKey())) return;
         orchestratorRun = null;
+        shouldRenderPlan = true;
         if (error.status === 404) {
             storageSet(orchestratorStorageKey(), "");
             orchestratorMessage = "保存的运行记录已不存在。";
@@ -4540,7 +4921,7 @@ async function loadOrchestratorRun({ quiet = false } = {}) {
         if (binding === orchestratorBinding
             && runId === storageGet(orchestratorStorageKey())) {
             orchestratorBusy = false;
-            renderNextStepPlan();
+            if (shouldRenderPlan) renderNextStepPlan();
             scheduleOrchestratorRefresh(runId, binding);
         }
     }
@@ -4554,20 +4935,8 @@ async function startOrchestratorRun() {
     const allowedWritePaths = [...new Set((task.items || [])
         .flatMap((item) => Array.isArray(item.write_paths) ? item.write_paths : []))];
     const autoAcceptL1 = nextStep.orchestratorAutoAcceptL1.checked;
-    const commands = orchestratorVerificationCommands(task);
-    const existingRun = orchestratorRun?.run;
-    if (!existingRun || existingRun.status !== "created") {
-        if (allowedWritePaths.length && !commands.length) {
-            orchestratorMessage = "请先为写入事项补充验证命令，再启动自动调度。";
-            renderOrchestratorPanel();
-            return;
-        }
-        if (commands.length && orchestratorCommandApproval !== JSON.stringify(commands)) {
-            orchestratorMessage = "请先检查并勾选授权执行以上验证命令。";
-            renderOrchestratorPanel();
-            return;
-        }
-    }
+    const workerMode = nextStep.orchestratorIsolatedWorktrees.checked ? "isolated" : "shared";
+    const projectDirectory = state.targetCwd || state.contextPacket?.cwd || "";
     orchestratorBusy = true;
     orchestratorMessage = "正在创建自动调度运行…";
     renderOrchestratorPanel();
@@ -4582,11 +4951,18 @@ async function startOrchestratorRun() {
                     task_id: task.id,
                     max_workers: 1,
                     policy: {
-                        repo_root: state.targetCwd || state.contextPacket?.cwd || "",
+                        repo_root: projectDirectory,
+                        worker_mode: projectDirectory ? workerMode : "isolated",
+                        verification_mode: "worker",
                         allowed_write_paths: allowedWritePaths,
                         auto_accept_l1: autoAcceptL1,
-                        verification_allowlist: commands,
                         worker_model_id: state.sessionModel || "",
+                        stage_planning: {
+                            enabled: nextStep.orchestratorStagePlanning.checked,
+                            timeout_seconds: 120,
+                            max_attempts: 1,
+                            model_id: "",
+                        },
                     },
                 }),
             }));
@@ -4596,7 +4972,9 @@ async function startOrchestratorRun() {
         }
         const started = await fetchJson(
             promptApiUrl(`/api/orchestrator/runs/${encodeURIComponent(run.run_id)}/start`),
-            promptRequestOptions({ method: "POST", body: "{}" }),
+            promptRequestOptions({
+                method: "POST", body: JSON.stringify({ worker_verification: true }),
+            }),
         );
         if (binding !== orchestratorBinding) return;
         orchestratorRun = { run: started.run, task, attempts: [], worktrees: [], events: [] };
@@ -4650,6 +5028,94 @@ async function updateOrchestratorAutoAccept(enabled) {
     }
 }
 
+async function updateOrchestratorStagePlanning(enabled) {
+    const run = orchestratorRun?.run;
+    if (!run) {
+        renderOrchestratorPanel();
+        return;
+    }
+    const binding = orchestratorBinding;
+    orchestratorBusy = true;
+    orchestratorMessage = enabled ? "正在启用阶段计划生成…" : "正在关闭阶段计划生成…";
+    renderOrchestratorPanel();
+    try {
+        const data = await fetchJson(
+            promptApiUrl(`/api/orchestrator/runs/${encodeURIComponent(run.run_id)}/policy`),
+            promptRequestOptions({
+                method: "POST",
+                body: JSON.stringify({
+                    stage_planning_enabled: enabled,
+                    stage_planning_timeout: 120,
+                }),
+            }),
+        );
+        if (binding !== orchestratorBinding) return;
+        orchestratorRun.run = data.run;
+        orchestratorMessage = enabled
+            ? "阶段完成后会生成下一阶段草稿，批准前不会派发。"
+            : "阶段完成后不会自动生成下一阶段计划。";
+        await loadOrchestratorRun({ quiet: true });
+    } catch (error) {
+        if (binding !== orchestratorBinding) return;
+        orchestratorMessage = error.message || "阶段计划设置失败。";
+    } finally {
+        if (binding === orchestratorBinding) {
+            orchestratorBusy = false;
+            renderOrchestratorPanel();
+        }
+    }
+}
+
+async function changeStagePlan(action) {
+    const run = orchestratorRun?.run;
+    const gate = orchestratorRun?.task?.stage_gate;
+    if (!run || !gate || orchestratorBusy) return;
+    let reason = "";
+    if (action === "reject") {
+        reason = window.prompt("请输入拒绝阶段草稿的理由。", "")?.trim() || "";
+        if (!reason) {
+            orchestratorMessage = "拒绝草稿需要填写理由。";
+            renderOrchestratorPanel();
+            return;
+        }
+    }
+    const binding = orchestratorBinding;
+    orchestratorBusy = true;
+    orchestratorMessage = action === "approve"
+        ? "正在批准下一阶段…"
+        : action === "reject" ? "正在拒绝草稿…" : "正在重新生成阶段计划…";
+    renderOrchestratorPanel();
+    try {
+        const data = await fetchJson(
+            promptApiUrl(`/api/orchestrator/runs/${encodeURIComponent(run.run_id)}/stage-plan/${action}`),
+            promptRequestOptions({
+                method: "POST",
+                body: JSON.stringify({
+                    request_id: gate.request_id || "",
+                    draft_digest: gate.draft_digest || "",
+                    reason,
+                    worker_verification: action === "approve",
+                }),
+            }),
+        );
+        if (binding !== orchestratorBinding) return;
+        orchestratorRun.run = data.run;
+        orchestratorMessage = action === "approve"
+            ? "已批准，下一阶段事项会重新进入调度。"
+            : action === "reject" ? "已拒绝，当前不会派发下一阶段事项。"
+                : "已请求重新生成，稍后刷新状态。";
+        await loadOrchestratorRun({ quiet: true });
+    } catch (error) {
+        if (binding !== orchestratorBinding) return;
+        orchestratorMessage = error.message || "阶段闸门操作失败。";
+    } finally {
+        if (binding === orchestratorBinding) {
+            orchestratorBusy = false;
+            renderOrchestratorPanel();
+        }
+    }
+}
+
 async function changeOrchestratorState(action) {
     const run = orchestratorRun?.run;
     if (!run || orchestratorBusy) return;
@@ -4660,7 +5126,12 @@ async function changeOrchestratorState(action) {
     try {
         const data = await fetchJson(
             promptApiUrl(`/api/orchestrator/runs/${encodeURIComponent(run.run_id)}/${action}`),
-            promptRequestOptions({ method: "POST", body: "{}" }),
+            promptRequestOptions({
+                method: "POST",
+                body: JSON.stringify({
+                    worker_verification: action === "resume",
+                }),
+            }),
         );
         orchestratorRun.run = data.run;
         orchestratorMessage = action === "pause" ? "已暂停新派发。" : "已恢复调度。";
@@ -4670,6 +5141,42 @@ async function changeOrchestratorState(action) {
     } finally {
         orchestratorBusy = false;
         renderOrchestratorPanel();
+    }
+}
+
+async function cancelOrchestratorRun() {
+    const run = orchestratorRun?.run;
+    if (!run || orchestratorBusy || ["completed", "cancelled"].includes(run.status)) return;
+    const reason = window.prompt("请输入取消自动调度运行的理由。", "")?.trim() || "";
+    if (!reason) {
+        orchestratorMessage = "取消运行需要填写理由。";
+        renderOrchestratorPanel();
+        return;
+    }
+    const binding = orchestratorBinding;
+    orchestratorBusy = true;
+    orchestratorMessage = "正在取消自动调度运行…";
+    renderOrchestratorPanel();
+    try {
+        const data = await fetchJson(
+            promptApiUrl(`/api/orchestrator/runs/${encodeURIComponent(run.run_id)}/cancel`),
+            promptRequestOptions({
+                method: "POST",
+                body: JSON.stringify({ reason }),
+            }),
+        );
+        if (binding !== orchestratorBinding) return;
+        orchestratorRun.run = data.run;
+        orchestratorMessage = "运行已取消；不会继续派发新事项。";
+        await loadOrchestratorRun({ quiet: true });
+    } catch (error) {
+        if (binding !== orchestratorBinding) return;
+        orchestratorMessage = error.message || "取消运行失败。";
+    } finally {
+        if (binding === orchestratorBinding) {
+            orchestratorBusy = false;
+            renderOrchestratorPanel();
+        }
     }
 }
 
@@ -4719,13 +5226,14 @@ function activeNextStepItems(task) {
 
 function nextStepItemReady(task, item) {
     return Boolean(item && item.status === "pending" && !item.blocker
+        && (!item.stage || item.stage === task.stage)
         && !task.items.some((entry) => entry.status === "in_progress")
         && (item.depends_on || []).every((id) => task.items.some((dependency) =>
             dependency.id === id && dependency.status === "completed")));
 }
 
 function nextStepPlanLocked() {
-    return PlanModelApi.planLocked({
+    return Boolean(orchestratorBusy) || PlanModelApi.planLocked({
         planBusy: nextStepPlanBusy,
         busy: state.busy,
         sending: state.sending,
@@ -4772,6 +5280,38 @@ function restorePlanDetailsState(state, root = nextStep.planContent) {
     }
 }
 
+function orchestratorVerificationEvidence(attempt) {
+    const raw = attempt?.result?.evidence;
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    try {
+        const evidence = JSON.parse(raw);
+        return evidence?.verification && typeof evidence.verification === "object"
+            ? evidence.verification : null;
+    } catch {
+        return null;
+    }
+}
+
+function renderNextStepGraph(graph, taskId) {
+    const details = nextStep.planGraph;
+    const scroller = nextStep.planGraphScroll;
+    const markup = graph ? PlanGraphApi.renderPlanGraph(graph) : "";
+    details.hidden = !graph;
+    // Keep the native scrollbar mounted during refresh, including while it is being dragged.
+    if (markup !== nextStepGraphMarkup) {
+        scroller.innerHTML = markup;
+        nextStepGraphMarkup = markup;
+    }
+    const graphTaskId = graph ? taskId : "";
+    if (details.dataset.taskId !== graphTaskId) {
+        details.dataset.taskId = graphTaskId;
+        if (graph) {
+            details.open = true;
+            scroller.scrollLeft = 0;
+        }
+    }
+}
+
 function renderNextStepPlan() {
     const detailsState = capturePlanDetailsState();
     const available = nextStepIsAvailable();
@@ -4786,23 +5326,35 @@ function renderNextStepPlan() {
     nextStep.planSubmit.disabled = locked;
     nextStep.planDismiss.disabled = locked;
     nextStep.planNote.disabled = locked;
-    if (!nextStepPlan) {
-        nextStep.planContent.innerHTML = "";
-        nextStep.railCount.textContent = "0 项";
-        return;
-    }
-    if (!nextStepPlan.tasks.length) {
-        nextStep.planContent.innerHTML = "<p>尚未建立计划，点击分析下一步。</p>";
+    nextStep.planCommit.disabled = locked;
+    nextStep.planRisk.disabled = locked;
+    if (!nextStepPlan?.tasks.length) {
+        nextStep.planTask.innerHTML = "";
+        renderNextStepGraph(null, "");
+        nextStep.planItems.innerHTML = nextStepPlan
+            ? "<p>尚未建立计划，点击分析下一步。</p>" : "";
         nextStep.railCount.textContent = "0 项";
         return;
     }
     const task = activeNextStepTask();
+    renderNextStepGraph(nextStepPlan.graph, task?.id || "");
     const tasks = nextStepPlan.tasks.map((entry) => `<option value="${escapeHtml(entry.id)}"
         ${entry.id === task?.id ? "selected" : ""}>${escapeHtml(compactPlanText(entry.goal || entry.id, 34))}
         ${entry.task_status === "archived" ? " · 已归档" : ""}</option>`);
     const items = sortedNextStepItems(task);
     const activeItems = activeNextStepItems(task);
     const archivedItems = items.filter((item) => isNextStepTerminal(item));
+    const run = orchestratorRun?.run;
+    const canSkipStage = task && Object.hasOwn(NEXT_STEP_STAGE_ORDER, task.stage)
+        && task.stage !== "verification"
+        && !items.some((item) => item.stage === task.stage && item.status === "completed")
+        && !nextStepPlan.decision_required
+        && !["planning", "awaiting_approval"].includes(task.stage_gate?.status)
+        && !items.some((item) => (!item.stage || item.stage === task.stage)
+            && (["in_progress", "awaiting_acceptance"].includes(item.status)
+                || (item.scope !== "suggested" && !isNextStepTerminal(item))))
+        && (!run || ["created", "paused", "completed", "cancelled"].includes(run.status)
+            || (run.status === "waiting_user" && run.wait_code === "no_items"));
     const orchestratorFailed = orchestratorRun?.run?.status === "failed";
     const orchestratorAttemptForItem = (itemId) => (orchestratorRun?.attempts || [])
         .filter((attempt) => attempt.item_id === itemId)
@@ -4823,6 +5375,16 @@ function renderNextStepPlan() {
         const terminal = isNextStepTerminal(item);
         const skipped = item.status === "skipped";
         const dispatchAttempt = orchestratorAttemptForItem(item.id);
+        const verificationEvidence = orchestratorVerificationEvidence(dispatchAttempt);
+        const stageEligible = !item.stage || item.stage === task.stage;
+        const stagePassed = !terminal && item.stage && task.stage
+            && Object.hasOwn(NEXT_STEP_STAGE_ORDER, item.stage)
+            && Object.hasOwn(NEXT_STEP_STAGE_ORDER, task.stage)
+            && NEXT_STEP_STAGE_ORDER[item.stage] < NEXT_STEP_STAGE_ORDER[task.stage];
+        const autoDispatchEligible = stageEligible
+            && (!item.scope || item.scope === "in_scope")
+            && task.stage_entry?.approved !== false
+            && (!item.requires_approval || item.approval_status === "approved");
         const activationDependency = (task.items || []).find((entry) =>
             entry.id === item.activation_item_id);
         const activationUnavailable = !terminal
@@ -4843,40 +5405,57 @@ function renderNextStepPlan() {
                 )
             ),
         );
-        const dispatchFailed = Boolean(!terminal && !activationUnavailable && dispatchAttempt
+        const attemptAbandoned = Boolean(
+            !terminal && item.status === "pending" && dispatchAttempt?.status === "cancelled",
+        );
+        const dispatchFailed = Boolean(!terminal && !activationUnavailable && stageEligible
+            && autoDispatchEligible && dispatchAttempt
             && ["exception", "failed", "unknown"].includes(dispatchAttempt.status)
             && !correlationIssue && !resultFailed);
         const approvalPending = Boolean(item.requires_approval
             && item.approval_status !== "approved")
-            && !terminal && !activationUnavailable;
+            && !terminal && !activationUnavailable && stageEligible
+            && task.stage_entry?.approved !== false;
         const displayStatus = skipped
             ? "已跳过"
             : correlationIssue ? "结果待核对"
                 : resultFailed ? "验收未通过"
                     : dispatchFailed ? "派发异常"
+                : attemptAbandoned ? "已放弃派发"
+                : stagePassed ? "阶段已过"
+                : !stageEligible ? "阶段未到"
+                : item.scope === "suggested" && item.status === "pending" ? "待你选择"
                 : activationUnavailable ? "条件未满足"
                     : approvalPending ? "待批准"
                         : NEXT_STEP_ITEM_LABELS[item.status] || item.status;
         const primaryActions = [];
         const moreActions = [];
+        const retryAction = (label) => `<button class="small-button" type="button"
+            data-orchestrator-retry="${escapeHtml(item.id)}"${
+                orchestratorBusy ? " disabled" : ""
+            }>${orchestratorBusy && orchestratorRetryItemId === item.id
+                ? "正在重新派发…" : label}</button>`;
         if (!terminal && !archived) {
-            if (resultFailed) {
-                primaryActions.push(`<button class="small-button" type="button"
-                    data-orchestrator-retry="${escapeHtml(item.id)}">重新执行验证</button>`);
-            } else if (correlationIssue) {
-                primaryActions.push(`<button class="small-button" type="button"
-                    data-orchestrator-retry="${escapeHtml(item.id)}">重新提交并核对</button>`);
+            if (resultFailed && autoDispatchEligible) {
+                primaryActions.push(retryAction("重新执行验证"));
+            } else if (correlationIssue && autoDispatchEligible) {
+                primaryActions.push(retryAction("重新提交并核对"));
             } else if (dispatchFailed) {
-                primaryActions.push(`<button class="small-button" type="button"
-                    data-orchestrator-retry="${escapeHtml(item.id)}">重试自动派发</button>`);
+                primaryActions.push(retryAction("重试自动派发"));
+            } else if (attemptAbandoned && autoDispatchEligible) {
+                primaryActions.push(retryAction("重新派发"));
             } else if (approvalPending) {
                 primaryActions.push(button("approve", item, "批准执行"));
+            } else if (stagePassed) {
+                primaryActions.push(button("extract_task", item, "转为后续任务"));
             }
             if (dispatchFailed || correlationIssue || resultFailed) {
                 // Keep retry as the only primary action for failed delivery or execution.
             } else if (approvalPending) {
                 // Approval is the only executable action until the user confirms.
-            } else if (activationUnavailable) {
+            } else if (stagePassed) {
+                // Convert a stale-stage item before it can enter another run.
+            } else if (activationUnavailable || !stageEligible) {
                 // A conditional follow-up stays hidden from dispatch until its condition changes.
             } else if (["deferred", "blocked"].includes(item.status)) {
                 primaryActions.push(button("resume", item, "恢复事项"));
@@ -4895,12 +5474,18 @@ function renderNextStepPlan() {
             }
             moreActions.push(button("cancel", item, "取消事项"));
             moreActions.push(button("supersede", item, "标记替代"));
+            if (dispatchAttempt?.status === "unknown"
+                && orchestratorRun?.run?.status === "waiting_user") {
+                moreActions.push(`<button class="small-button" type="button"
+                    data-orchestrator-abandon="${escapeHtml(item.id)}"${
+                        orchestratorBusy ? " disabled" : ""
+                    }>放弃未知派发</button>`);
+            }
             if (["pending", "in_progress"].includes(item.status)
                 || (item.status === "awaiting_acceptance" && orchestratorFailed)) {
                 moreActions.push(button("complete", item, "手动标记完成"));
             }
         }
-        const kind = { work: "工作", verification: "验证", proposal: "建议" }[item.kind] || "事项";
         const completed = item.status === "completed";
         const completionEvidence = completed
             ? item.completion_evidence || (item.evidence || []).at(-1) || ""
@@ -4924,8 +5509,8 @@ function renderNextStepPlan() {
             item.owner ? `负责人：${NEXT_STEP_OWNER_LABELS[item.owner] || item.owner}` : "",
             item.stage ? `阶段：${NEXT_STEP_STAGE_LABELS[item.stage] || item.stage}` : "",
             item.priority != null ? `优先级：${item.priority}` : "",
-            dependencies.length ? `依赖：${dependencies.join("；")}` : "",
-            item.reason ? `原因：${item.reason}` : "",
+            dependencies.length ? `前置事项：${dependencies.join("；")}` : "",
+            item.reason ? `推进理由：${item.reason}` : "",
         ].filter(Boolean);
         const actionMarkup = !terminal && !archived ? `
             <div class="next-step-item-actions">
@@ -4958,11 +5543,29 @@ function renderNextStepPlan() {
         const skipReasonMarkup = skipped && item.skip_reason
             ? `<p class="next-step-skip-reason">跳过原因：${escapeHtml(item.skip_reason)}</p>`
             : "";
+        const blockerBasis = {
+            explicit: "原文证据",
+            inferred: "模型推断",
+            runtime: "系统校验",
+        }[item.blocker_basis] || "";
+        const blockerMarkup = !terminal && item.blocker ? `<div class="next-step-blocker">
+            <p class="next-step-warning">阻塞：${escapeHtml(item.blocker)}</p>
+            ${blockerBasis ? `<small class="next-step-blocker-basis">判断依据：${blockerBasis}</small>` : ""}
+        </div>` : "";
+        const skippedVerification = verificationEvidence?.skipped_commands || [];
+        const verificationEvidenceMarkup = verificationEvidence ? `
+            <p class="next-step-verification-meta">验证策略：${
+                escapeHtml(verificationEvidence.verification_profile || "未记录")
+            }</p>
+            ${skippedVerification.length ? `<p class="next-step-verification-meta">已跳过：${
+                escapeHtml(skippedVerification.map((entry) => JSON.stringify(entry.argv)).join("，"))
+            }</p>` : ""}` : "";
         return `<li class="next-step-plan-item${recommended ? " recommended" : ""}${terminal ? " is-terminal" : ""}${archived ? " is-archived" : ""}" data-plan-item="${escapeHtml(item.id)}">
             <div class="next-step-item-title"><strong>${number}${escapeHtml(item.title)}</strong>
                 ${completed ? '<span class="next-step-tag next-step-complete-tag">✓ 验收通过</span>' : ""}
-                ${recommended ? '<span class="next-step-tag">推荐</span>' : ""}
                 <span class="next-step-tag${dispatchFailed || resultFailed || activationUnavailable ? " next-step-error-tag" : ""}">${escapeHtml(displayStatus)}</span>
+                ${item.requires_approval && item.approval_status === "approved"
+                    ? '<span class="next-step-context-tag">已批准</span>' : ""}
                 ${!terminal && !activationUnavailable && item.scope === "suggested" ? `<span class="next-step-context-tag">${item.authorized_by === "user" ? "当前选择" : "建议"}</span>` : ""}
             </div>
             ${dispatchSessionMarkup}
@@ -4972,17 +5575,17 @@ function renderNextStepPlan() {
             ${orchestratorRecoveryMarkup}
             ${activationReasonMarkup}
             ${skipReasonMarkup}
-            ${!terminal && item.blocker ? `<p class="next-step-warning">阻塞：${escapeHtml(item.blocker)}
-                ${item.blocker_basis === "explicit" ? " · 原文证据"
-                    : item.blocker_basis === "inferred" ? " · 模型推断" : ""}</p>` : ""}
+            ${blockerMarkup}
             ${completionMarkup}
             <details data-plan-details="item:${escapeHtml(item.id)}:verification">
-                <summary>${kind}详情与完成条件</summary>
+                <summary>事项说明与验收条件</summary>
                 ${detailMeta.length ? `<ul class="next-step-item-meta">${planList(detailMeta)}</ul>` : ""}
-                <p>完成条件</p><ul>${planList(item.completion_criteria) || "<li>尚未提供</li>"}</ul>
+                <p>验收条件</p><ul>${planList(item.completion_criteria) || "<li>尚未提供</li>"}</ul>
+                ${verificationEvidenceMarkup}
                 <p>来源轮次：${escapeHtml(item.source_turn_id || "未提供")}</p>
+                <p>来源原文</p>
                 <blockquote>${escapeHtml(item.source_quote || "暂无来源原文")}</blockquote>
-                <ul>${planList(item.evidence)}</ul>
+                ${item.evidence?.length ? `<p>已有证据</p><ul>${planList(item.evidence)}</ul>` : ""}
             </details>
             ${actionMarkup}
         </li>`;
@@ -5002,7 +5605,7 @@ function renderNextStepPlan() {
             · ${escapeHtml(NEXT_STEP_DELIVERY_LABELS[entry.delivery_status]
                 || entry.delivery_status || "送达状态未知")}
             ${entry.started_turn_id ? ` · 轮次 ${escapeHtml(entry.started_turn_id)}` : ""}</li>`);
-    nextStep.planContent.innerHTML = `
+    nextStep.planTask.innerHTML = `
         <div class="next-step-task-label">
             <div class="next-step-task-label-row"><span>任务</span>
                 <span class="next-step-inline-help" role="img" aria-label="任务归档说明"
@@ -5013,21 +5616,34 @@ function renderNextStepPlan() {
             </select>
         </div>
         ${nextStepPlan.decision_required || nextStepPlan.task_relation === "uncertain"
-            ? '<p class="next-step-warning">任务关系待确认，请选择要继续的任务。</p>' : ""}
+            ? '<p class="next-step-warning">任务关系待确认，请选择要继续的任务。</p>' : ""}`;
+    nextStep.planItems.innerHTML = `
+        ${canSkipStage ? `<button class="small-button" type="button"
+            data-plan-action="skip_stage" ${locked ? "disabled" : ""}>跳过当前阶段</button>` : ""}
         ${task ? `<div class="next-step-task-badges">
                 <span class="next-step-tag">${task.goal_basis === "inferred" ? "推测目标" : "明确目标"}</span>
                 <span class="next-step-tag">${escapeHtml(NEXT_STEP_STAGE_LABELS[task.stage] || task.stage || "未指定")}</span>
-                <span class="next-step-tag">${activeItems.length
-                    ? `待处理 ${activeItems.length}`
-                    : escapeHtml(NEXT_STEP_ITEM_LABELS[task.stage_status]
-                        || task.stage_status || "未指定")}</span>
+                <span class="next-step-tag">${task.stage_status === "completed"
+                    ? "阶段已完成"
+                    : activeItems.length ? `待处理 ${activeItems.length}`
+                        : escapeHtml(NEXT_STEP_ITEM_LABELS[task.stage_status]
+                            || task.stage_status || "未指定")}</span>
+                ${task.stage_status === "completed" && activeItems.length
+                    ? `<span class="next-step-tag">后续 ${activeItems.length} 项</span>` : ""}
             </div>
             <details class="next-step-task-context"
                 data-plan-details="task:${escapeHtml(task.id)}:context">
                 <summary>任务说明、依据与约束</summary>
                 <p class="next-step-task-full-goal">${escapeHtml(task.goal)}</p>
                 ${task.reason ? `<p>目标依据：${escapeHtml(task.reason)}</p>` : ""}
+                ${task.last_planning_mode ? `<p>上次规划：${escapeHtml(
+                    NEXT_STEP_PLANNING_LABELS[task.last_planning_mode] || task.last_planning_mode,
+                )}${task.last_mode_reason ? ` · ${escapeHtml(task.last_mode_reason)}` : ""}</p>` : ""}
                 <p>推荐原因：${escapeHtml(task.selection_reason || "暂无推荐")}</p>
+                ${(task.stage_history || []).filter((entry) => entry.status === "skipped")
+                    .map((entry) => `<p>已跳过${escapeHtml(
+                        NEXT_STEP_STAGE_LABELS[entry.from_stage] || entry.from_stage,
+                    )} · ${escapeHtml(entry.reason)}</p>`).join("")}
                 ${task.persistent_constraints?.length ? `<p>持续约束</p>
                     <ul>${planList(task.persistent_constraints)}</ul>` : ""}
                 ${task.constraints?.length ? `<p>本轮约束</p>
@@ -5110,19 +5726,33 @@ function beginNextStepPlanAction(action, itemId) {
     if (nextStepPlanLocked()) return;
     const task = activeNextStepTask();
     const item = task?.items.find((entry) => entry.id === itemId);
-    if (!item || isNextStepTerminal(item)) return;
-    if (!["defer", "cancel", "supersede", "complete"].includes(action)) return;
+    if (!task || (action !== "skip_stage" && (!item || isNextStepTerminal(item)))) return;
+    if (!["skip_stage", "approve", "defer", "cancel", "supersede", "complete"].includes(action)) return;
+    if (action === "approve" && orchestratorBusy) return;
     if (action === "defer" && ["in_progress", "awaiting_acceptance"].includes(item.status)) return;
     if (action === "complete" && !["pending", "in_progress", "awaiting_acceptance"]
         .includes(item.status)) return;
-    nextStepPlanAction = { action, itemId, taskId: task.id, version: nextStepPlan.version };
+    const highRisk = action === "approve" && nextStepApprovalNeedsRiskConfirmation(item);
+    nextStepPlanAction = {
+        action, itemId, taskId: task.id, version: nextStepPlan.version, highRisk,
+    };
     nextStep.planNote.value = "";
+    nextStep.planNote.placeholder = action === "approve"
+        ? "例如：仅重写 dev 分支，保留 deploy/releases ZIP 提交，并强制推送 origin/dev；执行前先备份仓库。"
+        : "";
     nextStep.planCommit.value = "";
     nextStep.planCommitRow.hidden = action !== "complete";
+    nextStep.planRisk.checked = false;
+    nextStep.planRiskRow.hidden = !highRisk;
     nextStep.planFormError.textContent = "";
-    nextStep.planFormLabel.textContent = action === "complete"
-        ? "验收证据（必填，请说明实际结果）"
-        : `${NEXT_STEP_ACTION_LABELS[action]}的原因（必填）`;
+    nextStep.planFormLabel.textContent = action === "approve"
+        ? `批准“${item.title}”的具体范围（必填）`
+        : action === "complete"
+            ? "验收证据（必填，请说明实际结果）"
+            : action === "skip_stage" ? "跳过当前阶段的原因（必填）"
+                : `${NEXT_STEP_ACTION_LABELS[action]}的原因（必填）`;
+    nextStep.planSubmit.textContent = action === "approve" ? "批准并继续"
+        : action === "skip_stage" ? "确认跳过" : "保存";
     renderNextStepPlan();
     nextStep.planNote.focus();
 }
@@ -5132,41 +5762,83 @@ async function submitNextStepPlanAction(event) {
     if (!nextStepPlanAction || nextStepPlanLocked()) return;
     const note = nextStep.planNote.value.trim();
     if (!note) {
-        nextStep.planFormError.textContent = "请填写原因或验收证据。";
+        nextStep.planFormError.textContent = "请填写批准范围、原因或验收证据。";
+        nextStep.planNote.focus();
         return;
     }
-    const { action, itemId, taskId, version } = nextStepPlanAction;
+    const { action, itemId, taskId, version, highRisk } = nextStepPlanAction;
     if (version !== nextStepPlan?.version || taskId !== activeNextStepTask()?.id) return;
+    if (action === "approve" && highRisk && !nextStep.planRisk.checked) {
+        nextStep.planFormError.textContent = "请先确认历史重写和强制推送的不可逆影响。";
+        nextStep.planRisk.focus();
+        return;
+    }
     const commit = action === "complete" ? nextStep.planCommit.value.trim() : "";
+    if (action === "approve") {
+        const approval = {
+            reason: note,
+            risk_acknowledged: Boolean(highRisk && nextStep.planRisk.checked),
+        };
+        const run = orchestratorRun?.run;
+        if (run && !["completed", "cancelled"].includes(run.status)) {
+            return approveOrchestratorItem(itemId, approval);
+        }
+        return mutateNextStepPlan("approve", { item_id: itemId, ...approval });
+    }
     await mutateNextStepPlan(action, { item_id: itemId,
         ...(action === "complete"
             ? { evidence: note, ...(commit ? { commit } : {}) }
             : { reason: note }) });
 }
 
+
 async function mutateNextStepPlan(action, fields = {}) {
     if (!nextStepPlan || nextStepPlanLocked()) return;
     const binding = nextStepPlanBinding;
     const operation = {};
     const { source, sessionId } = state;
+    const activeRun = orchestratorRun?.run;
+    const writableRun = activeRun && !["completed", "cancelled"].includes(activeRun.status);
+    const completeThroughRun = action === "complete" && writableRun;
+    const skipThroughRun = action === "skip_stage" && writableRun;
     nextStepPlanGeneration += 1;
     nextStepPlanBusy = operation;
     nextStepPlanMessage = "正在保存清单…";
     updateSendControls();
     try {
-        const data = await fetchJson(promptApiUrl("/api/next-step/plan"), promptRequestOptions({
+        const endpoint = completeThroughRun
+            ? `/api/orchestrator/items/${encodeURIComponent(fields.item_id)}/complete`
+            : skipThroughRun
+                ? `/api/orchestrator/runs/${encodeURIComponent(activeRun.run_id)}/skip-stage`
+                : "/api/next-step/plan";
+        const body = completeThroughRun
+            ? {
+                run_id: activeRun.run_id,
+                evidence: fields.evidence,
+                ...(fields.commit ? { commit: fields.commit } : {}),
+            }
+            : {
+                source, session_id: sessionId, version: nextStepPlan.version,
+                task_id: nextStepPlan.active_task_id, action, ...fields,
+            };
+        const data = await fetchJson(promptApiUrl(endpoint), promptRequestOptions({
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ source, session_id: sessionId, version: nextStepPlan.version,
-                task_id: nextStepPlan.active_task_id, action, ...fields }),
+            body: JSON.stringify(body),
         }));
         if (binding !== nextStepPlanBinding) return;
         validateNextStepPlanResponse(data, source, sessionId);
         acceptNextStepPlan(data.plan);
         operation.focusRecommendation = true;
         nextStepPlanAction = null;
+        if (completeThroughRun || skipThroughRun) {
+            await loadOrchestratorRun({ quiet: true });
+        }
     } catch (error) {
         if (binding !== nextStepPlanBinding) return;
-        if (error.status === 409) {
+        if (nextStepErrorCode(error) === "orchestrator_active") {
+            nextStepPlanBusy = null;
+            nextStepPlanMessage = `清单未保存：${error.message || "请先处理自动调度运行"} `;
+        } else if (error.status === 409) {
             if (nextStepAnalysis) markNextStepStale(nextStepAnalysis);
             nextStepPlanBusy = null;
             nextStepPlanAction = null;
@@ -5193,10 +5865,13 @@ async function handleNextStepPlanClick(event) {
         const { planAction: action, itemId } = button.dataset;
         if (action === "generate") return analyzeNextStep({ itemId });
         if (action === "resume") return mutateNextStepPlan("resume", { item_id: itemId });
-        if (action === "approve") {
-            return mutateNextStepPlan("approve", {
-                item_id: itemId, reason: "用户在目标与待办中批准执行",
+        if (action === "extract_task") {
+            return mutateNextStepPlan("extract_task", {
+                item_id: itemId, reason: "将阶段已过的事项转为独立后续任务",
             });
+        }
+        if (action === "approve") {
+            return beginNextStepPlanAction("approve", itemId);
         }
         if (["up", "down"].includes(action)) {
             const task = activeNextStepTask();
@@ -5215,14 +5890,62 @@ async function handleNextStepPlanClick(event) {
         return;
     }
     const retryButton = event.target.closest("button[data-orchestrator-retry]");
-    if (!retryButton || retryButton.disabled || orchestratorBusy || !orchestratorRun?.run) return;
-    return retryOrchestratorItem(retryButton.dataset.orchestratorRetry);
+    if (retryButton && !retryButton.disabled && !orchestratorBusy && orchestratorRun?.run) {
+        return retryOrchestratorItem(retryButton.dataset.orchestratorRetry);
+    }
+    const abandonButton = event.target.closest("button[data-orchestrator-abandon]");
+    if (abandonButton && !abandonButton.disabled && !orchestratorBusy
+        && orchestratorRun?.run) {
+        return abandonOrchestratorItem(abandonButton.dataset.orchestratorAbandon);
+    }
+}
+
+async function approveOrchestratorItem(itemId, approval) {
+    const run = orchestratorRun?.run;
+    if (!run || !itemId || !approval?.reason || orchestratorBusy) return;
+    const binding = orchestratorBinding;
+    orchestratorBusy = true;
+    orchestratorMessage = "正在批准事项并恢复调度…";
+    renderNextStepPlan();
+    renderOrchestratorPanel();
+    try {
+        const data = await fetchJson(
+            promptApiUrl(`/api/orchestrator/items/${encodeURIComponent(itemId)}/approve`),
+            promptRequestOptions({
+                method: "POST",
+                body: JSON.stringify({
+                    run_id: run.run_id,
+                    reason: approval.reason,
+                    risk_acknowledged: approval.risk_acknowledged,
+                }),
+            }),
+        );
+        if (binding !== orchestratorBinding) return;
+        if (data.plan) {
+            acceptNextStepPlan(data.plan);
+            nextStepPlanAction = null;
+            renderNextStepPlan();
+        }
+        orchestratorMessage = "事项已批准，原自动调度流程将继续执行。";
+        await loadOrchestratorRun({ quiet: true });
+    } catch (error) {
+        if (binding !== orchestratorBinding) return;
+        orchestratorMessage = error.message || "批准事项失败。";
+        await loadOrchestratorRun({ quiet: true });
+    } finally {
+        if (binding === orchestratorBinding) {
+            orchestratorBusy = false;
+            renderNextStepPlan();
+            renderOrchestratorPanel();
+        }
+    }
 }
 
 async function retryOrchestratorItem(itemId) {
     const run = orchestratorRun?.run;
     if (!run || !itemId || orchestratorBusy) return;
     orchestratorBusy = true;
+    orchestratorRetryItemId = itemId;
     orchestratorMessage = "正在重新派发事项…";
     renderNextStepPlan();
     try {
@@ -5239,10 +5962,45 @@ async function retryOrchestratorItem(itemId) {
         orchestratorMessage = "已重新派发，正在刷新状态。";
         await loadOrchestratorRun({ quiet: true });
     } catch (error) {
+        await loadOrchestratorRun({ quiet: true });
         orchestratorMessage = error.message || "重新派发失败。";
     } finally {
         orchestratorBusy = false;
+        orchestratorRetryItemId = "";
         renderNextStepPlan();
+    }
+}
+
+async function abandonOrchestratorItem(itemId) {
+    const run = orchestratorRun?.run;
+    if (!run || !itemId || orchestratorBusy) return;
+    const reason = window.prompt("请输入放弃这次未知派发的原因。", "")?.trim() || "";
+    if (!reason) return;
+    const binding = orchestratorBinding;
+    orchestratorBusy = true;
+    orchestratorMessage = "正在放弃无法确认的派发…";
+    renderNextStepPlan();
+    renderOrchestratorPanel();
+    try {
+        await fetchJson(
+            promptApiUrl(`/api/orchestrator/items/${encodeURIComponent(itemId)}/abandon`),
+            promptRequestOptions({
+                method: "POST",
+                body: JSON.stringify({ run_id: run.run_id, reason }),
+            }),
+        );
+        orchestratorMessage = "已放弃未知派发，可人工决定是否重新派发。";
+        await loadNextStepPlan();
+        await loadOrchestratorRun({ quiet: true });
+    } catch (error) {
+        if (binding !== orchestratorBinding) return;
+        orchestratorMessage = error.message || "放弃派发失败。";
+    } finally {
+        if (binding === orchestratorBinding) {
+            orchestratorBusy = false;
+            renderNextStepPlan();
+            renderOrchestratorPanel();
+        }
     }
 }
 
@@ -5274,6 +6032,11 @@ function renderNextStepControls() {
     const decision = analysis?.data?.status === "needs_user_decision";
     const hasDraft = analysis?.hasDraft === true;
     const hasText = Boolean(resultEl.value.trim());
+    const activeOrchestrator = orchestratorRun?.run;
+    const orchestratorOwnsSession = Boolean(
+        activeOrchestrator
+        && !["completed", "cancelled"].includes(activeOrchestrator.status),
+    );
     nextStep.analyze.hidden = !available;
     nextStep.directionRow.hidden = !available;
     nextStep.useDirection.disabled = nextStepPlanLocked();
@@ -5285,10 +6048,14 @@ function renderNextStepControls() {
     nextStep.selected.hidden = !selectedItem;
     nextStep.selected.textContent = selectedItem ? `草稿已选项：${selectedItem.title}` : "";
     nextStep.analyze.disabled = !available || state.busy || state.sending
-        || Boolean(analysis?.pending || analysis?.polling || nextStepPlanBusy);
+        || Boolean(analysis?.pending || analysis?.polling || nextStepPlanBusy)
+        || orchestratorOwnsSession;
     nextStep.panel.hidden = !analysis && !needsCheck;
     nextStep.status.textContent = analysis?.message
         || (needsCheck ? "原会话已开始新一轮，需要核对结果后验收。" : "");
+    if (orchestratorOwnsSession) {
+        nextStep.status.textContent = "自动调度运行期间不能重新分析下一步；请先取消或终结运行。";
+    }
     if (hasDraft && analysis.data?.status === "ready" && !analysis.submitted
         && !analysis.pending && !nextStepSendMode()) {
         nextStep.status.textContent = "草稿已生成。当前会话只支持复制结果。";
@@ -5329,6 +6096,10 @@ function renderNextStepBasis(data = {}) {
         ["最终结果", basis.final_result],
         ["证据", basis.evidence],
         ["判断理由", basis.reason],
+        ["本轮规划", data.planning_mode
+            ? (NEXT_STEP_PLANNING_LABELS[data.planning_mode] || data.planning_mode) : ""],
+        ["规划依据", data.mode_reason],
+        ["需要的动作", data.required_action],
         ["历史与上下文说明", data.context_warnings],
     ];
     nextStep.basis.innerHTML = fields.map(([label, value]) => {
@@ -5684,7 +6455,9 @@ async function sendToCurrentSession() {
         }));
         if (generation !== bindingGeneration) return;
         if (state.source !== requestSource || state.sessionId !== requestSessionId) return;
-        if (data.ok === false) throw new Error(data.error || "发送失败");
+        if (data.ok === false || data.accepted === false || data.delivery === "rejected") {
+            throw new Error(data.error || data.stop_reason || "目标桥接未接受消息");
+        }
         state.effectiveModel = String(data.effective_model || "unknown").trim();
         state.effectiveModelSource = state.source;
         renderEffectiveModel();
@@ -5706,13 +6479,21 @@ async function sendToCurrentSession() {
             statusBadge.className = "status-badge ready";
             statusBadge.textContent = "已填入待发送";
             setSendFeedback("已填入桌面 App 的输入框，请在 App 内确认后按回车发送", "warning");
+        } else if (data.delivery === "queued" || data.queue_id) {
+            const receipt = data.queue_id ? ` · 回执 ${data.queue_id}` : "";
+            const resumeWarning = Boolean(data.resume_warning);
+            statusBadge.textContent = resumeWarning ? "已排队，待唤醒" : "已排队";
+            setSendFeedback(
+                (resumeWarning
+                    ? "消息已排队，但未能唤醒目标会话；请在宿主中打开该会话，勿重复发送"
+                    : "已加入目标会话队列，尚未确认开始执行") + receipt,
+                resumeWarning ? "warning" : "success",
+            );
         } else {
             statusBadge.className = "status-badge ready";
             statusBadge.textContent = "已发送";
             setSendFeedback(
-                data.queue_id
-                    ? `已发送到当前会话 · ${data.queue_id}`
-                    : `已发送到当前会话 · ${modeLabel}`,
+                `已发送到当前会话 · ${modeLabel}`,
                 "success",
             );
         }
@@ -5984,6 +6765,8 @@ document.addEventListener("visibilitychange", () => {
 function runDraftHistoryCommand(command) {
     draftEl.focus();
     document.execCommand(command);
+    invalidatePolishRequest();
+    resetDraftAnalysis();
     updateDraftCount();
     updateDraftHistoryControls();
 }
@@ -5997,6 +6780,8 @@ $("#sample-button").addEventListener("click", () => {
     document.execCommand("insertText", false,
         "我觉得现在这个插件方向不太对，帮我把它改成独立侧边面板，既能结合当前对话上下文，又不要把润色流程塞进主会话。",
     );
+    invalidatePolishRequest();
+    resetDraftAnalysis();
     updateDraftHistoryControls();
 });
 $("#output-style").addEventListener("change", (event) => {
@@ -6014,6 +6799,8 @@ $("#output-structure").addEventListener("input", (event) => {
     }
 });
 draftEl.addEventListener("input", () => {
+    invalidatePolishRequest();
+    if (state.draftAnalysisDraft) resetDraftAnalysis();
     updateDraftCount();
     updateDraftHistoryControls();
     if (nextStepAnalysis) renderNextStepControls();

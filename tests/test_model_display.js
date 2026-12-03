@@ -5,6 +5,7 @@ const vm = require("node:vm");
 const sessionModelModule = require("../frontend/modules/session_model.js");
 const settingsModelModule = require("../frontend/modules/settings_model.js");
 const planModelModule = require("../frontend/modules/plan_model.js");
+const planGraphModule = require("../frontend/modules/plan_graph.js");
 
 function element() {
     const classes = new Set();
@@ -30,6 +31,7 @@ const sandbox = vm.createContext({
     PromptSidecarSessionModel: sessionModelModule,
     PromptSidecarSettingsModel: settingsModelModule,
     PromptSidecarPlanModel: planModelModule,
+    PromptSidecarPlanGraph: planGraphModule,
     document: {
         querySelector(selector) {
             if (!elements.has(selector)) elements.set(selector, element());
